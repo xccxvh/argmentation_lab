@@ -5,16 +5,28 @@
 小车速度约 0.5 m/s，果园路面不平整，图像会出现轻微、方向不完全固定的
 动态模糊。本模块只做轻到中度模糊，避免把果穗拖成无法辨认的亮带。
 
+参考分辨率换算
+--------------
+卷积核不再直接使用原图像素单位，而是使用“参考分辨率下的模糊长度”：
+
+    source_kernel = kernel_length_ref * max(H, W) / reference_long_side
+
+其中：
+- kernel_length_ref 是在 reference_long_side（默认 640，对齐 YOLO 输入）下
+  期望的模糊长度；
+- 在源图上生成卷积核时按图像最长边自动放大，保证图像缩放到 640 后仍具有
+  可比较的模糊强度。
+
 两种模式
 --------
 linear
-    构造一条长度约为 kernel_length 的直线，按 angle 旋转后归一化，
+    构造一条长度约为 source_kernel 的直线，按 angle 旋转后归一化，
     再用 cv2.filter2D 做方向卷积。angle=0° 表示水平方向。
 
 shake_like
     构造一条由 3~4 段短折线组成的轻微不规则轨迹（每段方向在主方向上
-    有 ±20° 左右抖动），作为卷积核。它比单一方向模糊更接近“小车 + 不平整
-    地面”的轻微抖动，但不做复杂的长轨迹相机抖动仿真。
+    有 ±shake_jitter_deg 抖动），作为卷积核。算法源码保留；本轮 YAML
+    三个等级统一使用 linear，不启用 shake_like。
 
 接口
 ----
@@ -45,7 +57,7 @@ def _sample_range(rng: np.random.Generator, value, name: str) -> float:
 
 def _sample_angle(params: dict, rng: np.random.Generator) -> float:
     """支持两种配置：
-    - angle: [low, high]        在单个角度带内均匀采样
+    - angle: [low, high]         在单个角度带内均匀采样
     - angle_bands: [[a,b],[c,d]] 先随机选一个角度带，再在带内采样
     """
     if "angle_bands" in params:
@@ -133,7 +145,7 @@ def _shake_kernel(
     rng: np.random.Generator,
     jitter_deg: float = 20.0,
 ):
-    """由 3~4 段短折线组成的轻微抖动核。"""
+    """由 3~4 段短折线组成的轻微抖动核（本轮 YAML 不启用）。"""
     length = max(3, int(length))
     size = int(np.ceil(length * 1.5)) + 5
     if size % 2 == 0:
@@ -176,19 +188,44 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     if image.dtype != np.uint8:
         raise ValueError(f"motion_blur 需要 uint8 图像，实际 dtype: {image.dtype}")
 
+    h, w = image.shape[:2]
+    source_long_side = max(h, w)
+    reference_long_side = int(params.get("reference_long_side", 640))
+    if reference_long_side <= 0:
+        raise ValueError(
+            f"reference_long_side 必须为正整数，实际为: {reference_long_side}"
+        )
+
     mode = _sample_mode(params, rng)
-    length = int(round(_sample_range(rng, params["kernel_length"], "kernel_length")))
-    length = max(3, length)
+    if "kernel_length_ref" not in params:
+        raise ValueError(
+            "motion_blur 需要 kernel_length_ref（参考分辨率下的模糊长度）"
+        )
+    kernel_length_ref = _sample_range(
+        rng, params["kernel_length_ref"], "kernel_length_ref"
+    )
+    if kernel_length_ref <= 0:
+        raise ValueError(f"kernel_length_ref 必须为正数: {kernel_length_ref}")
+
+    # 参考分辨率 -> 源图像素
+    source_kernel_float = (
+        kernel_length_ref * float(source_long_side) / float(reference_long_side)
+    )
+    source_length = max(3, int(round(source_kernel_float)))
+    kernel_length_ref_effective = (
+        source_length * float(reference_long_side) / float(source_long_side)
+    )
+
     sampled_angle = _sample_angle(params, rng)
     angle = sampled_angle % 180.0
 
     if mode == "linear":
-        kernel = _linear_kernel(length, angle)
+        kernel = _linear_kernel(source_length, angle)
         shake_info = {}
     else:
         jitter_deg = float(params.get("shake_jitter_deg", 20.0))
         kernel, n_steps, step_angles, jitter_deg = _shake_kernel(
-            length, angle, rng, jitter_deg
+            source_length, angle, rng, jitter_deg
         )
         shake_info = {
             "shake_steps": int(n_steps),
@@ -215,12 +252,22 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     if out.dtype != np.uint8:
         out = np.clip(out, 0, 255).astype(np.uint8)
 
-    h, w = image.shape[:2]
     applied = {
         "method": "motion_blur",
         "blur_type": "motion_blur",
         "mode": mode,
-        "kernel_length": int(length),
+        # 参考分辨率下的模糊长度（采样值）
+        "kernel_length_ref": round(float(kernel_length_ref), 4),
+        # 源图上的实际卷积核长度（整数像素）
+        "kernel_length": int(source_length),
+        # 由参考长度换算出的源图像素浮点值，便于审计
+        "source_kernel_length_float": round(float(source_kernel_float), 4),
+        # 实际整数核反算回参考分辨率的等效长度
+        "kernel_length_ref_effective": round(
+            float(kernel_length_ref_effective), 4
+        ),
+        "reference_long_side": int(reference_long_side),
+        "source_long_side": int(source_long_side),
         "angle": round(float(angle), 3),
         "sampled_angle": round(float(sampled_angle), 3),
         "kernel_size": [int(kernel.shape[0]), int(kernel.shape[1])],

@@ -1,6 +1,6 @@
 # ============================================================
-# 第一阶段（收缩版）：只保留两个高优先级泛化方向
-#   1. distance     距离 / 尺度泛化
+# 第一阶段（收缩版）算法优化：只保留两个方向
+#   1. distance     尺度泛化（Scale Generalization）
 #   2. motion_blur  轻微运动模糊泛化
 # 其余光照、色彩、阴影、遮挡、噪声等方向本阶段暂不实现。
 # ============================================================
@@ -8,48 +8,58 @@
 # 全局默认随机种子；命令行 --seed 可覆盖
 seed: 20261210
 
-# ---------------- 距离 / 尺度泛化 ----------------
+# ---------------- 尺度泛化（distance 模块） ----------------
+# 说明：本模块通过整幅图像缩放改变目标在画面中的表观尺度，
+# 属于图像平面上的尺度泛化，不是真实的 3D 距离/透视模拟。
 distance:
   enabled: true
   # 缩放插值方式：area 适合缩小，避免摩尔纹
   interpolation: area
+  # 填充区域高斯模糊 sigma，相对图像短边比例
+  padding_blur_sigma_ratio: 0.006
+  # 缩放内容与填充区域交界羽化 sigma，相对图像短边比例
+  feather_sigma_ratio: 0.0025
   levels:
     weak:
-      scale_range: [0.85, 0.95]       # 整幅图缩小比例
-      shift_x_ratio: [-0.03, 0.03]    # 水平平移，占原图宽度比例
-      shift_y_ratio: [-0.05, 0.02]    # 垂直平移，负值代表整体偏上
-      padding_mode: reflect           # reflect / replicate
+      scale_range: [0.96, 0.99]
+      shift_x_ratio: [-0.01, 0.01]
+      shift_y_ratio: [-0.01, 0.01]
+      padding_mode: blurred_reflect
     medium:
-      scale_range: [0.70, 0.85]
-      shift_x_ratio: [-0.05, 0.05]
-      shift_y_ratio: [-0.08, 0.03]
-      padding_mode: reflect
+      scale_range: [0.93, 0.96]
+      shift_x_ratio: [-0.01, 0.01]
+      shift_y_ratio: [-0.01, 0.01]
+      padding_mode: blurred_reflect
     strong:
-      scale_range: [0.55, 0.70]
-      shift_x_ratio: [-0.08, 0.08]
-      shift_y_ratio: [-0.10, 0.05]
-      padding_mode: reflect
+      scale_range: [0.90, 0.93]
+      shift_x_ratio: [-0.01, 0.01]
+      shift_y_ratio: [-0.01, 0.01]
+      padding_mode: blurred_reflect
 
 # ---------------- 运动模糊泛化 ----------------
+# kernel_length_ref 是“参考分辨率（reference_long_side）下的模糊长度”，
+# 实际卷积核长度按 source_kernel = kernel_length_ref * max(H, W) / reference_long_side 换算。
 motion_blur:
   enabled: true
+  # 参考分辨率：与 YOLO 640 输入对齐
+  reference_long_side: 640
   # 边界填充：reflect 避免出现黑边
   border_mode: reflect
-  # shake_like 每一段轨迹相对主方向的抖动角度（度）
+  # shake_like 每一段轨迹相对主方向的抖动角度（度）；本轮 YAML 不启用 shake_like
   shake_jitter_deg: 20
   levels:
     weak:
-      # 轻微抖动多出现在水平或垂直主方向附近；在两个角度带中二选一
+      # 第一轮统一 linear，保证三个等级的模糊强度可比较
       mode: [linear]
-      kernel_length: [3, 7]
+      kernel_length_ref: [1.5, 2.5]
       angle_bands: [[-15, 15], [75, 105]]
     medium:
-      mode: [linear, shake_like]
-      kernel_length: [7, 11]
+      mode: [linear]
+      kernel_length_ref: [2.5, 3.5]
       angle: [0, 180]
     strong:
-      mode: [linear, shake_like]
-      kernel_length: [11, 15]
+      mode: [linear]
+      kernel_length_ref: [3.5, 5.0]
       angle: [0, 180]
 
 # ---------------- 输出质量检查阈值 ----------------
@@ -59,3 +69,4 @@ quality:
   max_underexposed_ratio: 0.45  # 亮度 <= 5 的像素占比
   max_black_border_ratio: 0.50  # 边缘区域接近纯黑的像素占比
   border_fraction: 0.02         # 边缘检查带宽，占对应边长的比例
+  max_padding_area_ratio: 0.20  # 填充面积占比超过 20% 时记 warning

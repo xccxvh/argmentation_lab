@@ -75,6 +75,16 @@ FIELDNAMES = [
     "angle",
     "sampled_angle",
     "kernel_size",
+    # 第一阶段优化新增字段（原有字段含义保持不变）
+    "content_area_ratio",
+    "padding_area_ratio",
+    "padding_blur_sigma",
+    "feather_sigma",
+    "source_long_side",
+    "reference_long_side",
+    "kernel_length_ref",
+    "kernel_length_ref_effective",
+    "laplacian_variance_ratio",
 ]
 
 
@@ -125,8 +135,20 @@ def _build_params(config: dict, module: str, level: str) -> dict:
     params = dict(levels[level])
     if module == "distance":
         params.setdefault("interpolation", module_cfg.get("interpolation", "area"))
+        params.setdefault(
+            "padding_blur_sigma_ratio",
+            module_cfg.get("padding_blur_sigma_ratio", 0.006),
+        )
+        params.setdefault(
+            "feather_sigma_ratio",
+            module_cfg.get("feather_sigma_ratio", 0.0025),
+        )
     elif module == "motion_blur":
         params.setdefault("border_mode", module_cfg.get("border_mode", "reflect"))
+        params.setdefault(
+            "reference_long_side",
+            module_cfg.get("reference_long_side", 640),
+        )
         params.setdefault(
             "shake_jitter_deg", module_cfg.get("shake_jitter_deg", 20)
         )
@@ -206,6 +228,33 @@ def _check_output(
     return status, ";".join(issues), stats
 
 
+def _laplacian_variance(image: np.ndarray) -> float:
+    """灰度 Laplacian 方差，用于衡量运动模糊前后的清晰度变化。"""
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+
+def _apply_extra_quality_checks(
+    status: str,
+    issues: str,
+    applied: dict,
+    quality_cfg: dict,
+) -> tuple[str, str]:
+    """根据实际增强参数追加参数级 warning（不删除图像）。"""
+    max_padding = float(quality_cfg.get("max_padding_area_ratio", 0.20))
+    padding = applied.get("padding_area_ratio")
+    if padding is not None:
+        try:
+            padding = float(padding)
+        except (TypeError, ValueError):
+            padding = None
+    if padding is not None and padding > max_padding:
+        message = f"padding_area:{padding:.3f}"
+        issues = f"{issues};{message}" if issues else message
+        status = "warning"
+    return status, issues
+
+
 def _row_from_result(
     *,
     path: Path,
@@ -256,6 +305,19 @@ def _row_from_result(
             json.dumps(applied["kernel_size"])
             if "kernel_size" in applied
             else ""
+        ),
+        "content_area_ratio": applied.get("content_area_ratio", ""),
+        "padding_area_ratio": applied.get("padding_area_ratio", ""),
+        "padding_blur_sigma": applied.get("padding_blur_sigma", ""),
+        "feather_sigma": applied.get("feather_sigma", ""),
+        "source_long_side": applied.get("source_long_side", ""),
+        "reference_long_side": applied.get("reference_long_side", ""),
+        "kernel_length_ref": applied.get("kernel_length_ref", ""),
+        "kernel_length_ref_effective": applied.get(
+            "kernel_length_ref_effective", ""
+        ),
+        "laplacian_variance_ratio": applied.get(
+            "laplacian_variance_ratio", ""
         ),
     }
 
@@ -484,7 +546,21 @@ def main(argv: list[str] | None = None) -> int:
                 failures += 1
                 continue
 
+            # 运动模糊：记录模糊前后的 Laplacian 方差比
+            if module_name == "motion_blur":
+                lap_before = _laplacian_variance(image)
+                lap_after = _laplacian_variance(out)
+                applied["laplacian_variance_before"] = round(lap_before, 6)
+                applied["laplacian_variance_after"] = round(lap_after, 6)
+                if lap_before > 1e-12:
+                    applied["laplacian_variance_ratio"] = round(
+                        float(lap_after / lap_before), 6
+                    )
+
             status, issues, stats = _check_output(image, out, quality_cfg)
+            status, issues = _apply_extra_quality_checks(
+                status, issues, applied, quality_cfg
+            )
             out_path = (
                 output_root
                 / module_name

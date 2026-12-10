@@ -1,4 +1,8 @@
-# 第一阶段样例结果（distance / motion_blur）
+# 第一阶段第一轮历史结果（distance / motion_blur）
+
+> 本目录是 main 阶段的第一轮结果，使用旧缩放/模糊范围和 `reflect` 填充。
+> 后续算法优化版结果见 `results/phase1_optimized_bmp/`。
+> distance 模块应称为“尺度泛化”，不代表真实 3D 距离模拟。
 
 ## 输入
 

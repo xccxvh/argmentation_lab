@@ -1,7 +1,14 @@
-"""第一阶段两个模块的基础测试。
+"""第一阶段算法优化的基础测试。
 
 运行：
     python -m unittest discover -s tests -v
+
+覆盖：
+- distance：blurred_reflect 尺寸/dtype、填充面积计算、羽化/模糊实际执行、
+  固定 seed 可复现、>20% 填充 warning、原图不被修改；
+- motion_blur：参考分辨率换算、3072×2048 与 4000×3000 等效模糊长度一致、
+  三等级递增、linear/shake_like 可运行、可复现、原图不被修改；
+- runner：新 CSV 字段、Laplacian variance ratio、端到端可复现。
 """
 
 from __future__ import annotations
@@ -13,6 +20,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
 import numpy as np
 import yaml
 
@@ -29,9 +37,19 @@ CONFIG_PATH = ROOT / "config" / "augmentation.yaml"
 def make_image(height: int = 120, width: int = 160, seed: int = 0) -> np.ndarray:
     rng = np.random.default_rng(seed)
     base = rng.integers(40, 220, size=(height, width, 3), dtype=np.uint8)
-    # 加一点低频结构，避免纯噪声图
     base[height // 3 : 2 * height // 3, width // 3 : 2 * width // 3] = [30, 160, 60]
     return base
+
+
+def make_large_image(height: int, width: int) -> np.ndarray:
+    """用于分辨率换算测试的大图（内容简单，避免测试过慢）。"""
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    image[height // 4 : 3 * height // 4, width // 4 : 3 * width // 4] = [40, 160, 60]
+    image[
+        height // 2 : min(height, height // 2 + 40),
+        width // 3 : 2 * width // 3,
+    ] = [220, 220, 220]
+    return image
 
 
 def load_config() -> dict:
@@ -44,25 +62,82 @@ class DistanceTests(unittest.TestCase):
         self.config = load_config()
         self.image = make_image()
 
-    def test_all_levels(self):
+    def test_all_levels_padding_area(self):
         for level in runner.LEVELS:
             with self.subTest(level=level):
                 params = runner._build_params(self.config, "distance", level)
-                rng = np.random.default_rng(1234)
-                out, applied = distance.apply(self.image, params, rng)
+                out, applied = distance.apply(
+                    self.image, params, np.random.default_rng(1234)
+                )
 
                 self.assertEqual(out.shape, self.image.shape)
                 self.assertEqual(out.dtype, np.uint8)
-                self.assertTrue(np.array_equal(out, distance.apply(
-                    self.image, params, np.random.default_rng(1234)
-                )[0]))
-                for key in ("scale_factor", "offset_x", "offset_y", "padding_mode"):
-                    self.assertIn(key, applied)
+                self.assertEqual(applied["padding_mode"], "blurred_reflect")
+                self.assertGreater(applied["padding_blur_sigma"], 0)
+                self.assertGreater(applied["feather_sigma"], 0)
+
+                content = applied["content_area_ratio"]
+                padding = applied["padding_area_ratio"]
+                expected_content = (
+                    applied["scale_factor"] * applied["scale_factor_y"]
+                )
+                self.assertAlmostEqual(content, expected_content, places=5)
+                self.assertAlmostEqual(padding, 1.0 - content, places=5)
 
                 low, high = params["scale_range"]
-                self.assertGreaterEqual(applied["scale_factor"], low - 0.001)
-                self.assertLessEqual(applied["scale_factor"], high + 0.001)
-                self.assertEqual(applied["padding_mode"], params["padding_mode"])
+                pad_min = 1.0 - high * high
+                pad_max = 1.0 - low * low
+                # 小图上 new_w/new_h 取整会让实际面积略偏离理论值
+                self.assertGreaterEqual(padding, pad_min - 1e-2)
+                self.assertLessEqual(padding, pad_max + 1e-2)
+
+    def test_blurred_reflect_content_sharp_padding_blurred(self):
+        params = runner._build_params(self.config, "distance", "medium")
+        out_blur, applied = distance.apply(
+            self.image, params, np.random.default_rng(77)
+        )
+
+        params_reflect = dict(params)
+        params_reflect["padding_mode"] = "reflect"
+        out_ref, _ = distance.apply(
+            self.image, params_reflect, np.random.default_rng(77)
+        )
+
+        self.assertFalse(np.array_equal(out_blur, out_ref))
+
+        top, left = applied["paste_position"]
+        content_w, content_h = applied["content_size"]
+        # 内容中心应保持清晰，且与纯 reflect 结果一致
+        cy0 = top + content_h // 4
+        cy1 = top + 3 * content_h // 4
+        cx0 = left + content_w // 4
+        cx1 = left + 3 * content_w // 4
+        self.assertTrue(
+            np.array_equal(
+                out_blur[cy0:cy1, cx0:cx1], out_ref[cy0:cy1, cx0:cx1]
+            )
+        )
+
+        # 填充区域的 Laplacian 方差应低于未模糊的 reflect
+        h, w = self.image.shape[:2]
+        mask = np.ones((h, w), dtype=bool)
+        mask[top : top + content_h, left : left + content_w] = False
+        gray_blur = cv2.cvtColor(out_blur, cv2.COLOR_RGB2GRAY)
+        gray_ref = cv2.cvtColor(out_ref, cv2.COLOR_RGB2GRAY)
+        lap_blur = cv2.Laplacian(gray_blur, cv2.CV_64F)[mask].var()
+        lap_ref = cv2.Laplacian(gray_ref, cv2.CV_64F)[mask].var()
+        self.assertLess(lap_blur, lap_ref)
+
+    def test_fixed_seed_reproducible(self):
+        params = runner._build_params(self.config, "distance", "strong")
+        out1, applied1 = distance.apply(
+            self.image, params, np.random.default_rng(2026)
+        )
+        out2, applied2 = distance.apply(
+            self.image, params, np.random.default_rng(2026)
+        )
+        self.assertTrue(np.array_equal(out1, out2))
+        self.assertEqual(applied1, applied2)
 
     def test_input_not_modified(self):
         params = runner._build_params(self.config, "distance", "medium")
@@ -70,20 +145,62 @@ class DistanceTests(unittest.TestCase):
         distance.apply(self.image, params, np.random.default_rng(7))
         self.assertTrue(np.array_equal(before, self.image))
 
-    def test_replicate_padding(self):
-        params = runner._build_params(self.config, "distance", "strong")
-        params["padding_mode"] = "replicate"
-        out, applied = distance.apply(
-            self.image, params, np.random.default_rng(11)
+    def test_legacy_padding_modes(self):
+        for mode in ("reflect", "replicate"):
+            with self.subTest(mode=mode):
+                params = runner._build_params(
+                    self.config, "distance", "strong"
+                )
+                params["padding_mode"] = mode
+                out, applied = distance.apply(
+                    self.image, params, np.random.default_rng(11)
+                )
+                self.assertEqual(out.shape, self.image.shape)
+                self.assertEqual(applied["padding_mode"], mode)
+                self.assertEqual(applied["padding_blur_sigma"], 0.0)
+                self.assertEqual(applied["feather_sigma"], 0.0)
+
+    def test_padding_area_warning(self):
+        params = runner._build_params(self.config, "distance", "medium")
+        params["scale_range"] = [0.5, 0.5]
+        _, applied = distance.apply(
+            self.image, params, np.random.default_rng(5)
         )
-        self.assertEqual(applied["padding_mode"], "replicate")
-        self.assertEqual(out.shape, self.image.shape)
+        self.assertGreater(applied["padding_area_ratio"], 0.20)
+
+        status, issues = runner._apply_extra_quality_checks(
+            "ok", "", applied, {"max_padding_area_ratio": 0.20}
+        )
+        self.assertEqual(status, "warning")
+        self.assertIn("padding_area", issues)
 
 
 class MotionBlurTests(unittest.TestCase):
     def setUp(self):
         self.config = load_config()
         self.image = make_image(seed=3)
+
+    def _check_applied(self, applied: dict, params: dict):
+        h, w = self.image.shape[:2]
+        long_side = max(h, w)
+        ref_low, ref_high = params["kernel_length_ref"]
+        self.assertGreaterEqual(applied["kernel_length_ref"], ref_low)
+        self.assertLessEqual(applied["kernel_length_ref"], ref_high)
+        self.assertEqual(applied["reference_long_side"], 640)
+        self.assertEqual(applied["source_long_side"], long_side)
+        expected_source = max(
+            3, int(round(applied["source_kernel_length_float"]))
+        )
+        self.assertEqual(applied["kernel_length"], expected_source)
+        expected_effective = (
+            applied["kernel_length"]
+            * applied["reference_long_side"]
+            / long_side
+        )
+        self.assertAlmostEqual(
+            applied["kernel_length_ref_effective"], expected_effective, places=3
+        )
+        self.assertAlmostEqual(applied["kernel_sum"], 1.0, places=5)
 
     def test_all_levels_and_modes(self):
         for level in runner.LEVELS:
@@ -106,10 +223,9 @@ class MotionBlurTests(unittest.TestCase):
                     self.assertTrue(np.array_equal(out, out2))
                     self.assertEqual(applied, applied2)
                     self.assertEqual(applied["mode"], mode)
-                    self.assertIn("kernel_length", applied)
-                    self.assertIn("angle", applied)
+                    self.assertIn("kernel_length_ref", applied)
                     self.assertIn("kernel_size", applied)
-                    self.assertAlmostEqual(applied["kernel_sum"], 1.0, places=5)
+                    self._check_applied(applied, params)
 
     def test_input_not_modified(self):
         params = runner._build_params(self.config, "motion_blur", "strong")
@@ -117,28 +233,64 @@ class MotionBlurTests(unittest.TestCase):
         motion_blur.apply(self.image, params, np.random.default_rng(5))
         self.assertTrue(np.array_equal(before, self.image))
 
-    def test_kernel_length_range(self):
-        params = runner._build_params(self.config, "motion_blur", "weak")
-        for seed in range(10):
+    def test_levels_increase(self):
+        refs = []
+        for level in runner.LEVELS:
+            params = runner._build_params(self.config, "motion_blur", level)
             _, applied = motion_blur.apply(
-                self.image, params, np.random.default_rng(seed)
+                self.image, params, np.random.default_rng(42)
             )
-            low, high = params["kernel_length"]
-            self.assertGreaterEqual(applied["kernel_length"], low)
-            self.assertLessEqual(applied["kernel_length"], high)
+            refs.append(applied["kernel_length_ref"])
+            low, high = params["kernel_length_ref"]
+            self.assertGreaterEqual(applied["kernel_length_ref"], low)
+            self.assertLessEqual(applied["kernel_length_ref"], high)
+        self.assertLess(refs[0], refs[1])
+        self.assertLess(refs[1], refs[2])
+
+        levels = [
+            self.config["motion_blur"]["levels"][name]["kernel_length_ref"]
+            for name in runner.LEVELS
+        ]
+        self.assertLessEqual(levels[0][1], levels[1][0])
+        self.assertLessEqual(levels[1][1], levels[2][0])
+
+    def test_reference_resolution_consistency(self):
+        image_3072 = make_large_image(2048, 3072)
+        image_4000 = make_large_image(3000, 4000)
+        params = runner._build_params(self.config, "motion_blur", "medium")
+
+        _, a = motion_blur.apply(
+            image_3072, params, np.random.default_rng(123)
+        )
+        _, b = motion_blur.apply(
+            image_4000, params, np.random.default_rng(123)
+        )
+
+        self.assertEqual(a["kernel_length_ref"], b["kernel_length_ref"])
+        self.assertNotEqual(a["kernel_length"], b["kernel_length"])
+        self.assertAlmostEqual(
+            a["kernel_length_ref_effective"],
+            a["kernel_length_ref"],
+            delta=0.15,
+        )
+        self.assertAlmostEqual(
+            b["kernel_length_ref_effective"],
+            b["kernel_length_ref"],
+            delta=0.15,
+        )
+        self.assertAlmostEqual(
+            a["kernel_length_ref_effective"],
+            b["kernel_length_ref_effective"],
+            delta=0.20,
+        )
 
 
 class SeedTests(unittest.TestCase):
     def test_stable_subseed(self):
         a = runner.stable_subseed(1, "a/b.png", "distance", "weak")
-        b = runner.stable_subseed(1, "a/b.png", "distance", "weak")
-        self.assertEqual(a, b)
-        self.assertNotEqual(
-            a, runner.stable_subseed(2, "a/b.png", "distance", "weak")
-        )
-        self.assertNotEqual(
-            a, runner.stable_subseed(1, "a/c.png", "distance", "weak")
-        )
+        self.assertEqual(a, runner.stable_subseed(1, "a/b.png", "distance", "weak"))
+        self.assertNotEqual(a, runner.stable_subseed(2, "a/b.png", "distance", "weak"))
+        self.assertNotEqual(a, runner.stable_subseed(1, "a/c.png", "distance", "weak"))
         self.assertNotEqual(
             a, runner.stable_subseed(1, "a/b.png", "motion_blur", "weak")
         )
@@ -182,7 +334,7 @@ class RunnerTests(unittest.TestCase):
                 "--input", str(input_dir),
                 "--output", str(out_a),
                 "--module", "all",
-                "--level", "weak",
+                "--level", "medium",
                 "--limit", "1",
                 "--seed", "99",
                 "--config", str(CONFIG_PATH),
@@ -194,18 +346,18 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(runner.main(args_b), 0)
 
             self.assertTrue((out_a / "originals" / "testimg__original.png").exists())
-            distance_png = out_a / "distance" / "testimg__distance__weak.png"
-            blur_png = out_a / "motion_blur" / "testimg__motion_blur__weak.png"
+            distance_png = out_a / "distance" / "testimg__distance__medium.png"
+            blur_png = out_a / "motion_blur" / "testimg__motion_blur__medium.png"
             self.assertTrue(distance_png.exists())
             self.assertTrue(blur_png.exists())
 
             distance_a = load_image(distance_png)
             distance_b = load_image(
-                out_b / "distance" / "testimg__distance__weak.png"
+                out_b / "distance" / "testimg__distance__medium.png"
             )
             blur_a = load_image(blur_png)
             blur_b = load_image(
-                out_b / "motion_blur" / "testimg__motion_blur__weak.png"
+                out_b / "motion_blur" / "testimg__motion_blur__medium.png"
             )
             self.assertTrue(np.array_equal(distance_a, distance_b))
             self.assertTrue(np.array_equal(blur_a, blur_b))
@@ -217,13 +369,30 @@ class RunnerTests(unittest.TestCase):
             ) as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(len(rows), 2)
-            modules = {row["module"] for row in rows}
-            self.assertEqual(modules, {"distance", "motion_blur"})
+            self.assertEqual(
+                {row["module"] for row in rows}, {"distance", "motion_blur"}
+            )
             for row in rows:
                 self.assertEqual(row["quality_status"], "ok")
                 params = json.loads(row["params_json"])
                 self.assertIn("seed", params)
                 self.assertIn("config_file", params)
+
+            distance_row = next(
+                row for row in rows if row["module"] == "distance"
+            )
+            blur_row = next(
+                row for row in rows if row["module"] == "motion_blur"
+            )
+            self.assertNotEqual(distance_row["padding_area_ratio"], "")
+            self.assertNotEqual(distance_row["padding_blur_sigma"], "")
+            self.assertNotEqual(blur_row["kernel_length_ref"], "")
+            self.assertNotEqual(blur_row["reference_long_side"], "")
+            self.assertNotEqual(blur_row["laplacian_variance_ratio"], "")
+            self.assertGreater(
+                float(blur_row["laplacian_variance_ratio"]), 0.0
+            )
+            self.assertLess(float(blur_row["laplacian_variance_ratio"]), 1.5)
 
             # 原始输入图片没有被修改
             self.assertTrue(np.array_equal(load_image(input_path), image))
