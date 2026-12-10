@@ -1,0 +1,61 @@
+# ============================================================
+# 第一阶段（收缩版）：只保留两个高优先级泛化方向
+#   1. distance     距离 / 尺度泛化
+#   2. motion_blur  轻微运动模糊泛化
+# 其余光照、色彩、阴影、遮挡、噪声等方向本阶段暂不实现。
+# ============================================================
+
+# 全局默认随机种子；命令行 --seed 可覆盖
+seed: 20261210
+
+# ---------------- 距离 / 尺度泛化 ----------------
+distance:
+  enabled: true
+  # 缩放插值方式：area 适合缩小，避免摩尔纹
+  interpolation: area
+  levels:
+    weak:
+      scale_range: [0.85, 0.95]       # 整幅图缩小比例
+      shift_x_ratio: [-0.03, 0.03]    # 水平平移，占原图宽度比例
+      shift_y_ratio: [-0.05, 0.02]    # 垂直平移，负值代表整体偏上
+      padding_mode: reflect           # reflect / replicate
+    medium:
+      scale_range: [0.70, 0.85]
+      shift_x_ratio: [-0.05, 0.05]
+      shift_y_ratio: [-0.08, 0.03]
+      padding_mode: reflect
+    strong:
+      scale_range: [0.55, 0.70]
+      shift_x_ratio: [-0.08, 0.08]
+      shift_y_ratio: [-0.10, 0.05]
+      padding_mode: reflect
+
+# ---------------- 运动模糊泛化 ----------------
+motion_blur:
+  enabled: true
+  # 边界填充：reflect 避免出现黑边
+  border_mode: reflect
+  # shake_like 每一段轨迹相对主方向的抖动角度（度）
+  shake_jitter_deg: 20
+  levels:
+    weak:
+      # 轻微抖动多出现在水平或垂直主方向附近；在两个角度带中二选一
+      mode: [linear]
+      kernel_length: [3, 7]
+      angle_bands: [[-15, 15], [75, 105]]
+    medium:
+      mode: [linear, shake_like]
+      kernel_length: [7, 11]
+      angle: [0, 180]
+    strong:
+      mode: [linear, shake_like]
+      kernel_length: [11, 15]
+      angle: [0, 180]
+
+# ---------------- 输出质量检查阈值 ----------------
+# 只用于发现异常并写入记录，不会自动删除或拒绝任何结果。
+quality:
+  max_overexposed_ratio: 0.50   # 亮度 >= 250 的像素占比
+  max_underexposed_ratio: 0.45  # 亮度 <= 5 的像素占比
+  max_black_border_ratio: 0.50  # 边缘区域接近纯黑的像素占比
+  border_fraction: 0.02         # 边缘检查带宽，占对应边长的比例

@@ -1,0 +1,138 @@
+{
+  "created_at": "2026-12-10T09:01:19.886601+00:00",
+  "input": "F:\\augmentation_lab\\input_samples",
+  "output": "F:\\augmentation_lab\\results\\phase1_two_modules",
+  "config_file": "F:\\augmentation_lab\\config\\augmentation.yaml",
+  "modules": [
+    "distance",
+    "motion_blur"
+  ],
+  "level": "strong",
+  "seed": 20261210,
+  "limit": 2,
+  "image_count": 2,
+  "outputs_written": 4,
+  "failures": 0,
+  "config": {
+    "seed": 20261210,
+    "distance": {
+      "enabled": true,
+      "interpolation": "area",
+      "levels": {
+        "weak": {
+          "scale_range": [
+            0.85,
+            0.95
+          ],
+          "shift_x_ratio": [
+            -0.03,
+            0.03
+          ],
+          "shift_y_ratio": [
+            -0.05,
+            0.02
+          ],
+          "padding_mode": "reflect"
+        },
+        "medium": {
+          "scale_range": [
+            0.7,
+            0.85
+          ],
+          "shift_x_ratio": [
+            -0.05,
+            0.05
+          ],
+          "shift_y_ratio": [
+            -0.08,
+            0.03
+          ],
+          "padding_mode": "reflect"
+        },
+        "strong": {
+          "scale_range": [
+            0.55,
+            0.7
+          ],
+          "shift_x_ratio": [
+            -0.08,
+            0.08
+          ],
+          "shift_y_ratio": [
+            -0.1,
+            0.05
+          ],
+          "padding_mode": "reflect"
+        }
+      }
+    },
+    "motion_blur": {
+      "enabled": true,
+      "border_mode": "reflect",
+      "shake_jitter_deg": 20,
+      "levels": {
+        "weak": {
+          "mode": [
+            "linear"
+          ],
+          "kernel_length": [
+            3,
+            7
+          ],
+          "angle_bands": [
+            [
+              -15,
+              15
+            ],
+            [
+              75,
+              105
+            ]
+          ]
+        },
+        "medium": {
+          "mode": [
+            "linear",
+            "shake_like"
+          ],
+          "kernel_length": [
+            7,
+            11
+          ],
+          "angle": [
+            0,
+            180
+          ]
+        },
+        "strong": {
+          "mode": [
+            "linear",
+            "shake_like"
+          ],
+          "kernel_length": [
+            11,
+            15
+          ],
+          "angle": [
+            0,
+            180
+          ]
+        }
+      }
+    },
+    "quality": {
+      "max_overexposed_ratio": 0.5,
+      "max_underexposed_ratio": 0.45,
+      "max_black_border_ratio": 0.5,
+      "border_fraction": 0.02
+    }
+  },
+  "software_versions": {
+    "python": "3.13.9",
+    "numpy": "2.3.5",
+    "opencv": "4.11.0",
+    "pyyaml": "6.0.3",
+    "pillow": "12.0.0",
+    "rawpy": "0.25.0"
+  }
+}

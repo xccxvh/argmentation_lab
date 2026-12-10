@@ -1,0 +1,7 @@
+# Python 3.13 测试通过
+numpy==2.3.5
+opencv-python-headless==4.11.0.86
+Pillow==12.0.0
+PyYAML==6.0.3
+# 仅用于读取测试图片中的 DNG（相机 RAW）；普通图片不依赖 rawpy
+rawpy==0.25.0
