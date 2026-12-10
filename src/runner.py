@@ -41,8 +41,10 @@ MODULES = {
     "motion_blur": motion_blur,
 }
 MODULE_ORDER = {"distance": 0, "motion_blur": 1}
-LEVELS = ["weak", "medium", "strong"]
-LEVEL_ORDER = {name: i for i, name in enumerate(LEVELS)}
+BASE_LEVELS = ["weak", "medium", "strong"]
+MOTION_LEVELS = ["weak", "medium", "strong", "extreme"]
+LEVELS = MOTION_LEVELS
+LEVEL_ORDER = {name: i for i, name in enumerate(MOTION_LEVELS)}
 
 FIELDNAMES = [
     "original_path",
@@ -85,6 +87,17 @@ FIELDNAMES = [
     "kernel_length_ref",
     "kernel_length_ref_effective",
     "laplacian_variance_ratio",
+    # 第二轮新增字段
+    "center_x",
+    "center_y",
+    "center_scale",
+    "transition_ratio",
+    "mapping_monotonic",
+    "boundary_max_error_px",
+    "out_of_bounds_pixels",
+    "kernel_center_offset_px",
+    "kernel_centroid_to_anchor_px",
+    "direction_seed",
 ]
 
 
@@ -134,6 +147,10 @@ def _build_params(config: dict, module: str, level: str) -> dict:
         raise ValueError(f"模块 {module} 没有等级 {level}")
     params = dict(levels[level])
     if module == "distance":
+        params.setdefault("method", module_cfg.get("method", "scale_pad"))
+        params.setdefault(
+            "nonlinear", module_cfg.get("nonlinear", {})
+        )
         params.setdefault("interpolation", module_cfg.get("interpolation", "area"))
         params.setdefault(
             "padding_blur_sigma_ratio",
@@ -148,6 +165,10 @@ def _build_params(config: dict, module: str, level: str) -> dict:
         params.setdefault(
             "reference_long_side",
             module_cfg.get("reference_long_side", 640),
+        )
+        params.setdefault(
+            "direction_range",
+            module_cfg.get("direction_range", [0, 180]),
         )
         params.setdefault(
             "shake_jitter_deg", module_cfg.get("shake_jitter_deg", 20)
@@ -319,6 +340,34 @@ def _row_from_result(
         "laplacian_variance_ratio": applied.get(
             "laplacian_variance_ratio", ""
         ),
+        "center_x": (
+            applied["center"][0]
+            if isinstance(applied.get("center"), (list, tuple))
+            and len(applied["center"]) == 2
+            else ""
+        ),
+        "center_y": (
+            applied["center"][1]
+            if isinstance(applied.get("center"), (list, tuple))
+            and len(applied["center"]) == 2
+            else ""
+        ),
+        "center_scale": applied.get("center_scale", ""),
+        "transition_ratio": applied.get("transition_ratio", ""),
+        "mapping_monotonic": applied.get("mapping_monotonic", ""),
+        "boundary_max_error_px": applied.get("boundary_max_error_px", ""),
+        "out_of_bounds_pixels": applied.get("out_of_bounds_pixels", ""),
+        "kernel_center_offset_px": applied.get(
+            "kernel_center_offset_px", ""
+        ),
+        "kernel_centroid_to_anchor_px": applied.get(
+            "kernel_centroid_to_anchor_px", ""
+        ),
+        "direction_seed": (
+            applied.get("direction_seed")
+            if applied.get("direction_seed") is not None
+            else ""
+        ),
     }
 
 
@@ -438,7 +487,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--level",
         choices=LEVELS,
         default="weak",
-        help="增强等级，默认 weak（优先轻到中度）",
+        help="增强等级，默认 weak；extreme 仅 motion_blur 支持",
     )
     parser.add_argument("--seed", type=int, default=None, help="覆盖 YAML 中的全局种子")
     parser.add_argument(
@@ -470,17 +519,26 @@ def main(argv: list[str] | None = None) -> int:
 
     seed = int(args.seed if args.seed is not None else config.get("seed", 0))
     requested = ["distance", "motion_blur"] if args.module == "all" else [args.module]
-    modules = [
-        name
-        for name in requested
-        if bool(config.get(name, {}).get("enabled", True))
-    ]
+    modules = []
+    unsupported_levels = []
+    for name in requested:
+        if not bool(config.get(name, {}).get("enabled", True)):
+            continue
+        if args.level not in config.get(name, {}).get("levels", {}):
+            unsupported_levels.append(name)
+            continue
+        modules.append(name)
     if not modules:
         print(
-            f"[error] 没有可运行的模块（配置中被禁用）: {requested}",
+            f"[error] 没有模块支持等级 {args.level}: {requested}",
             file=sys.stderr,
         )
         return 1
+    if unsupported_levels:
+        print(
+            f"[info] 等级 {args.level} 不适用于 {unsupported_levels}，已跳过",
+            file=sys.stderr,
+        )
     for name in modules:
         _build_params(config, name, args.level)  # 提前校验等级配置
 
@@ -538,6 +596,11 @@ def main(argv: list[str] | None = None) -> int:
                 seed, relpath.as_posix(), module_name, args.level
             )
             rng = np.random.default_rng(subseed)
+            if module_name == "motion_blur":
+                # 方向只由图片路径决定，不包含等级：同图四等级方向一致
+                params["direction_seed"] = stable_subseed(
+                    seed, relpath.as_posix(), "motion_blur", "direction"
+                )
 
             try:
                 out, applied = module.apply(image, params, rng)

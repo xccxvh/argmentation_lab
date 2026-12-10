@@ -1,72 +1,87 @@
 # ============================================================
-# 第一阶段（收缩版）算法优化：只保留两个方向
-#   1. distance     尺度泛化（Scale Generalization）
-#   2. motion_blur  轻微运动模糊泛化
-# 其余光照、色彩、阴影、遮挡、噪声等方向本阶段暂不实现。
+# 第二阶段：运动模糊增强 + 非线性尺度泛化
+#   1. motion_blur  固定参考分辨率模糊长度，四等级
+#   2. distance     保留 scale_pad 基准；新增 nonlinear_scale
+# 其余光照、色彩、阴影、遮挡、噪声等方向仍不实现。
 # ============================================================
 
 # 全局默认随机种子；命令行 --seed 可覆盖
 seed: 20261210
 
 # ---------------- 尺度泛化（distance 模块） ----------------
-# 说明：本模块通过整幅图像缩放改变目标在画面中的表观尺度，
-# 属于图像平面上的尺度泛化，不是真实的 3D 距离/透视模拟。
+# method:
+#   nonlinear_scale : 新增的 remap 非线性空间变换（本轮默认）
+#   scale_pad       : 原有 reflect / blurred_reflect 缩放基准
 distance:
   enabled: true
-  # 缩放插值方式：area 适合缩小，避免摩尔纹
+  method: nonlinear_scale
+  # ---- scale_pad 基准参数 ----
   interpolation: area
-  # 填充区域高斯模糊 sigma，相对图像短边比例
   padding_blur_sigma_ratio: 0.006
-  # 缩放内容与填充区域交界羽化 sigma，相对图像短边比例
   feather_sigma_ratio: 0.0025
+  # ---- nonlinear_scale 参数 ----
+  nonlinear:
+    # 中心位置，(x, y) 归一化到 [0,1]；[0.5, 0.5] 为图像中心
+    center: [0.5, 0.5]
+    # 从中心缩放过渡到边界恒等映射的径向比例，0~1
+    transition_ratio: 0.7
+    interpolation: linear
+    # 映射本身始终落在图像内；replicate 仅用于边界像素插值的数值保护
+    border_mode: replicate
   levels:
     weak:
+      # scale_pad 基准（method=scale_pad 时使用）
       scale_range: [0.96, 0.99]
       shift_x_ratio: [-0.01, 0.01]
       shift_y_ratio: [-0.01, 0.01]
       padding_mode: blurred_reflect
+      # nonlinear_scale 中心缩放比例
+      center_scale: 0.85
     medium:
       scale_range: [0.93, 0.96]
       shift_x_ratio: [-0.01, 0.01]
       shift_y_ratio: [-0.01, 0.01]
       padding_mode: blurred_reflect
+      center_scale: 0.70
     strong:
       scale_range: [0.90, 0.93]
       shift_x_ratio: [-0.01, 0.01]
       shift_y_ratio: [-0.01, 0.01]
       padding_mode: blurred_reflect
+      center_scale: 0.55
 
 # ---------------- 运动模糊泛化 ----------------
-# kernel_length_ref 是“参考分辨率（reference_long_side）下的模糊长度”，
-# 实际卷积核长度按 source_kernel = kernel_length_ref * max(H, W) / reference_long_side 换算。
+# kernel_length_ref 是 640 参考分辨率下的模糊长度；
+# 实际源图卷积核 = kernel_length_ref * max(H, W) / reference_long_side。
+# 同一张图片不同等级使用同一个运动方向；不同图片方向随机。
 motion_blur:
   enabled: true
-  # 参考分辨率：与 YOLO 640 输入对齐
   reference_long_side: 640
-  # 边界填充：reflect 避免出现黑边
+  # 运动方向范围（度），每张图独立采样一次，四个等级共用
+  direction_range: [0, 180]
   border_mode: reflect
-  # shake_like 每一段轨迹相对主方向的抖动角度（度）；本轮 YAML 不启用 shake_like
+  # shake_like 源码保留；本轮四个等级统一 linear
   shake_jitter_deg: 20
   levels:
     weak:
-      # 第一轮统一 linear，保证三个等级的模糊强度可比较
       mode: [linear]
-      kernel_length_ref: [1.5, 2.5]
-      angle_bands: [[-15, 15], [75, 105]]
+      kernel_length_ref: 3
     medium:
       mode: [linear]
-      kernel_length_ref: [2.5, 3.5]
-      angle: [0, 180]
+      kernel_length_ref: 6
     strong:
       mode: [linear]
-      kernel_length_ref: [3.5, 5.0]
-      angle: [0, 180]
+      kernel_length_ref: 10
+    extreme:
+      # 仅作为测试等级
+      mode: [linear]
+      kernel_length_ref: 15
 
 # ---------------- 输出质量检查阈值 ----------------
 # 只用于发现异常并写入记录，不会自动删除或拒绝任何结果。
 quality:
-  max_overexposed_ratio: 0.50   # 亮度 >= 250 的像素占比
-  max_underexposed_ratio: 0.45  # 亮度 <= 5 的像素占比
-  max_black_border_ratio: 0.50  # 边缘区域接近纯黑的像素占比
-  border_fraction: 0.02         # 边缘检查带宽，占对应边长的比例
-  max_padding_area_ratio: 0.20  # 填充面积占比超过 20% 时记 warning
+  max_overexposed_ratio: 0.50
+  max_underexposed_ratio: 0.45
+  max_black_border_ratio: 0.50
+  border_fraction: 0.02
+  max_padding_area_ratio: 0.20

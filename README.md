@@ -1,15 +1,15 @@
-# 葡萄绿果期图像泛化（第一阶段算法优化版）
+# 葡萄绿果期图像泛化（第二阶段：运动模糊 + 非线性尺度）
 
-本分支只维护两个泛化方向：
+本分支在上一轮两个模块的基础上做定向增强：
 
-1. **distance（尺度泛化）**：通过整幅图像缩放改变果穗在画面中的表观尺度；
-2. **motion_blur（轻微运动模糊）**：模拟小车行驶、路面不平整造成的轻微动态退化。
+1. **motion_blur**：用 640 参考分辨率固定模糊长度，四等级（weak/medium/strong/extreme）；
+2. **distance**：保留原有 `scale_pad`（reflect / blurred_reflect）基准，新增基于
+   `cv2.remap` 的 `nonlinear_scale` 非线性空间变换。
 
-本阶段不增加其他泛化模块，不引入新的第三方依赖，保留原有工程结构、CLI、
-YAML 配置、随机种子机制、CSV 记录和原图只读机制。
+本阶段只处理 RGB 图像，不使用深度图、YOLO 标注、分割、模型训练或复杂评价流程；
+不引入新的第三方依赖。
 
-> 重要：distance 模块做的是**图像平面上的尺度泛化**，不是真实的 3D 距离、
-> 透视或相机位姿模拟，也不能替代真实 1.5 m 采集数据。
+> 说明：distance 模块是**图像平面的尺度泛化**，不是真实 3D 距离/透视/相机位姿模拟。
 
 ---
 
@@ -18,19 +18,21 @@ YAML 配置、随机种子机制、CSV 记录和原图只读机制。
 ```text
 augmentation_lab/
 ├── config/
-│   └── augmentation.yaml          # 两个模块的全部参数（weak/medium/strong）
+│   └── augmentation.yaml          # 两个模块的全部参数
 ├── src/
 │   ├── __init__.py
-│   ├── distance.py                # 尺度泛化（distance 模块）
-│   ├── motion_blur.py             # 运动模糊 + 参考分辨率换算
-│   ├── image_loader.py            # PNG/JPEG/WEBP/BMP/DNG 读取
-│   └── runner.py                  # 运行、CSV 记录、质量检查
+│   ├── distance.py                # scale_pad 基准 + nonlinear_scale
+│   ├── motion_blur.py             # 640 参考分辨率线性运动模糊
+│   ├── image_loader.py            # PNG/JPEG/WEBP/BMP/DNG
+│   └── runner.py                  # 运行、等级过滤、CSV、质量检查
 ├── tests/
-│   └── test_augmentation.py       # 14 项测试
+│   └── test_augmentation.py       # 22 项测试
 ├── results/
-│   ├── phase1_two_modules/        # 第一轮历史结果（reflect 填充）
-│   └── phase1_optimized_bmp/      # 本轮 8 张 BMP × 3 等级结果
-├── CHANGES.md                     # 修改前后算法差异说明
+│   ├── phase1_two_modules/        # 第一轮历史结果（reflect）
+│   ├── phase1_optimized_bmp/      # 第二轮前置：blurred_reflect 结果
+│   └── phase2_round2/             # 本轮 32 运动模糊 + 24 非线性尺度
+├── CHANGES.md                     # 第一轮算法差异
+├── CHANGES_ROUND2.md              # 本轮算法差异
 ├── run_lab.py
 ├── requirements.txt
 └── README.md
@@ -46,168 +48,178 @@ augmentation_lab/
 
 ```bash
 python -m venv .venv
-# Windows
 .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-`requirements.txt` 固定了已验证版本：
-
-```text
-numpy==2.3.5
-opencv-python-headless==4.11.0.86
-Pillow==12.0.0
-PyYAML==6.0.3
-rawpy==0.25.0
-```
-
-> `rawpy` 只用于读取 DNG；只处理 PNG/JPEG/BMP 时可以不安装。
-> 未激活虚拟环境时，可直接使用 `.venv\Scripts\python run_lab.py ...`。
+依赖不变：`numpy`、`opencv-python-headless`、`Pillow`、`PyYAML`、`rawpy`。
+`rawpy` 仅用于 DNG；本轮输入是 BMP。
 
 ---
 
 ## 3. 运行方式
 
 ```bash
-# 两个模块一起
-python run_lab.py --input 图片目录 --output 输出目录 --module all --level weak
-
-# 单独运行
-python run_lab.py --input 图片目录 --output 输出目录 --module distance --level weak
+# 运动模糊，四个等级
 python run_lab.py --input 图片目录 --output 输出目录 --module motion_blur --level weak
+python run_lab.py --input 图片目录 --output 输出目录 --module motion_blur --level medium
+python run_lab.py --input 图片目录 --output 输出目录 --module motion_blur --level strong
+python run_lab.py --input 图片目录 --output 输出目录 --module motion_blur --level extreme
+
+# 非线性尺度，三个等级
+python run_lab.py --input 图片目录 --output 输出目录 --module distance --level weak
+python run_lab.py --input 图片目录 --output 输出目录 --module distance --level medium
+python run_lab.py --input 图片目录 --output 输出目录 --module distance --level strong
 ```
 
-| 参数 | 说明 |
-|---|---|
-| `--input` | 单张图片或图片目录（目录递归查找支持的格式） |
-| `--output` | 输出目录，自动创建 |
-| `--module` | `distance` / `motion_blur` / `all` |
-| `--level` | `weak` / `medium` / `strong`，默认 `weak` |
-| `--seed` | 覆盖 YAML 中的全局随机种子 |
-| `--limit` | 最多处理图片数，默认 10；`0` 表示不限制 |
-| `--config` | YAML 配置路径，默认 `config/augmentation.yaml` |
-
-`--limit` 默认 10，避免误对全量数据集执行增强。
+- `extreme` 只适用于 `motion_blur`。`--module all --level extreme` 会自动跳过
+  distance，并输出提示。
+- `--limit` 默认 10；建议本阶段用 `--limit 8`。
+- `--seed` 可覆盖 YAML 的全局种子；本轮默认 `20261210`。
 
 ---
 
-## 4. distance：尺度泛化（Scale Generalization）
+## 4. motion_blur：640 参考分辨率线性模糊
 
-### 4.1 算法说明
-
-当前没有果穗检测框，不能只缩小目标区域，因此采用**整幅图像缩放 + 输出尺寸不变**：
-
-1. 按 `scale_range` 缩小整幅图像（`cv2.INTER_AREA`）；
-2. 把缩小后的内容放回与原图同尺寸的画布；
-3. 默认使用新增的 **`blurred_reflect`** 填充：
-   - 先对缩小图做 `BORDER_REFLECT_101`，得到整幅反射画布；
-   - 对整幅画布做高斯模糊，得到模糊背景；
-   - 把清晰缩小图贴回内容矩形，内容保持清晰；
-   - 用羽化 alpha 蒙版混合清晰内容与模糊背景，消除硬拼接边；
-4. 加入很小范围的水平/垂直平移；
-5. 输出宽高、通道数、dtype 与原图完全一致。
-
-与第一轮的 `reflect` 相比，`blurred_reflect` 会把边缘重复的叶片、枝条柔化，
-减少“镜像复制”观感。
-
-### 4.2 参数
-
-| 等级 | scale_range | shift_x_ratio | shift_y_ratio | padding_mode |
-|---|---|---|---|---|
-| weak | 0.96 ~ 0.99 | -0.01 ~ 0.01 | -0.01 ~ 0.01 | blurred_reflect |
-| medium | 0.93 ~ 0.96 | -0.01 ~ 0.01 | -0.01 ~ 0.01 | blurred_reflect |
-| strong | 0.90 ~ 0.93 | -0.01 ~ 0.01 | -0.01 ~ 0.01 | blurred_reflect |
-
-模块级参数：
-
-- `padding_blur_sigma_ratio: 0.006`：填充区高斯模糊 sigma 相对图像短边的比例；
-- `feather_sigma_ratio: 0.0025`：内容/填充交界羽化 sigma 相对短边的比例；
-- 实际 `padding_blur_sigma = max(1.0, ratio × min(H, W))`，`feather_sigma` 同理。
-
-例如 3072×2048 输入：`padding_blur_sigma ≈ 12.288`，`feather_sigma ≈ 5.12`。
-
-`padding_mode` 仍支持 `reflect` 和 `replicate` 作为兼容选项；本轮 YAML 默认
-使用 `blurred_reflect`。
-
-### 4.3 记录与 warning
-
-`params_json` 和 CSV 记录：
-
-- `scale_factor`、`scale_factor_y`、`requested_scale`
-- `offset_x`、`offset_y`、`offset_x_ratio`、`offset_y_ratio`
-- `padding_mode`、`padding_pixels`、`paste_position`
-- `content_area_ratio`：内容矩形面积 / 原图面积
-- `padding_area_ratio`：1 − content_area_ratio
-- `padding_blur_sigma`、`feather_sigma`
-- `interpolation`、`input_size`、`output_size`
-
-质量检查中，若 `padding_area_ratio > 20%`，CSV 的 `quality_status` 记为
-`warning`，`quality_issues` 增加 `padding_area:...`；**不会删除或拒绝图像**。
-当前三档缩放范围的最大填充面积约 19%，正常情况下不触发该 warning。
-
-### 4.4 适用范围与局限
-
-- 仅改变图像平面上的表观尺度，不模拟真实距离、透视、遮挡或光照；
-- 模糊填充是合成背景，仍可能保留柔化后的边缘内容；
-- 没有果穗检测框，缩放作用于整幅图，背景也一起变小；
-- 不应把生成图当作真实 1.5 m 采集数据使用。
-
----
-
-## 5. motion_blur：参考分辨率换算
-
-### 5.1 为什么改
-
-旧版卷积核直接使用原图像素长度。图像送入 YOLO 640 输入后会被缩小，原图上的
-11~15 px 模糊在 640 输入中只剩约 2~3 px，模糊强度明显减弱，且不同分辨率
-图片的等效模糊不一致。
-
-本版把参数定义为**参考分辨率下的模糊长度**：
+### 4.1 参考分辨率换算
 
 ```text
 source_kernel = kernel_length_ref * max(H, W) / reference_long_side
 ```
 
-- `reference_long_side` 默认 640，与 YOLO 输入对齐；
-- `kernel_length_ref` 是在 640 参考分辨率下期望的模糊长度；
-- 源图上按最长边自动放大卷积核；
-- 记录参考长度、实际源图长度和反算回参考分辨率的等效长度。
+`reference_long_side` 默认 640，与 YOLO 输入对齐。这样同一模糊长度在
+3072×2048 和 4000×3000 图像缩放到 640 后具有可比性。
 
-例如 3072×2048 输入，`reference_long_side=640`，放大系数为 4.8：
-`kernel_length_ref=3.0` → 源图实际卷积核约 14 px，缩回 640 后约 2.92 px。
+| 等级 | kernel_length_ref @640 | 3072×2048 源图实际 | 4000×3000 源图实际 |
+|---|---|---|---|
+| weak | 3 px | 14 px | 19 px |
+| medium | 6 px | 29 px | 38 px |
+| strong | 10 px | 48 px | 63 px |
+| extreme | 15 px | 72 px | 94 px |
 
-### 5.2 参数
+实际卷积核长度取整且最小 3 px；CSV 同时记录参考长度、源图浮点换算值、
+源图整数长度和反算回 640 的等效长度。
 
-| 等级 | mode | kernel_length_ref | 3072×2048 源图约 | 4000×3000 源图约 |
-|---|---|---|---|---|
-| weak | linear | 1.5 ~ 2.5 | 7 ~ 12 px | 9 ~ 16 px |
-| medium | linear | 2.5 ~ 3.5 | 12 ~ 17 px | 16 ~ 22 px |
-| strong | linear | 3.5 ~ 5.0 | 17 ~ 24 px | 22 ~ 31 px |
+### 4.2 方向一致性
 
-- 第一轮三个等级统一使用 `linear`，保证模糊强度可比较；
-- `angle`：weak 在 `[-15,15]` 或 `[75,105]` 两个角度带随机；medium/strong 为 0~180°；
-- `shake_like` 算法源码保留，但本轮 YAML 三个等级均不启用；
-- 边界使用 `BORDER_REFLECT_101`，避免黑边。
+- 同一张图片的 weak/medium/strong/extreme **共用同一个运动方向**；
+- 不同图片方向独立随机；
+- 方向由 `direction_seed = blake2b(global_seed | 图片相对路径 | motion_blur | direction)`
+  生成，不包含等级；
+- `direction_range` 在 YAML 中配置，默认 `[0, 180]`。
 
-### 5.3 记录
+### 4.3 卷积核检查
 
-- `mode`（`linear` / `shake_like`）
-- `reference_long_side`、`source_long_side`
-- `kernel_length_ref`（采样值）
-- `kernel_length`（源图实际整数像素长度）
-- `source_kernel_length_float`（换算浮点值）
-- `kernel_length_ref_effective`（实际整数核反算回参考分辨率的等效长度）
-- `angle`、`sampled_angle`、`kernel_size`、`kernel_sum`
-- `laplacian_variance_ratio`：运动模糊后 / 前 的灰度 Laplacian 方差比；
-  越小表示清晰度下降越多。该值只记录，不自动判定通过/失败。
+每次生成核后检查并记录：
 
-### 5.4 适用范围与局限
+- `kernel_sum`：归一化权重和，必须为 1（误差 1e-5 内，否则报错）；
+- `kernel_center_offset_px`：质心到几何中心的距离；
+- `kernel_centroid_to_anchor_px`：质心到 filter2D anchor 的距离；
+- 使用质心四舍五入后的位置作为 filter2D anchor，尽量保证居中。
 
-- 参考长度按最长边换算，不使用目标尺度或检测框；
-- 卷积核长度取整数且最小 3 px，小图上的实际等效长度可能略大于参考长度，
-  CSV 会记录实际值；
-- `shake_like` 是短折线近似，不是完整相机抖动仿真；
-- 不模拟滚动快门、非均匀运动或不同景深的模糊。
+`extreme` 仅用于测试，不用于正式训练数据。
+
+### 4.4 记录
+
+`mode`、`kernel_length_ref`、`kernel_length`、`source_kernel_length_float`、
+`kernel_length_ref_effective`、`reference_long_side`、`source_long_side`、
+`direction_seed`、`direction_range`、`angle`、`kernel_size`、`kernel_sum`、
+`kernel_center_offset_px`、`kernel_centroid_to_anchor_px`、
+`laplacian_variance_ratio`（模糊后/前 Laplacian 方差比，越低越模糊）。
+
+---
+
+## 5. distance：scale_pad 基准 + nonlinear_scale
+
+### 5.1 两种方法
+
+在 YAML 中切换：
+
+```yaml
+distance:
+  method: nonlinear_scale   # nonlinear_scale | scale_pad
+```
+
+- **scale_pad**（原有基准，保留）：
+  - 整幅缩小 + 放回原尺寸画布；
+  - 支持 `reflect` / `replicate` / `blurred_reflect`；
+  - `blurred_reflect` 对填充区高斯模糊，内容/填充交界羽化。
+- **nonlinear_scale**（本轮新增）：
+  - 基于 `cv2.remap` 的径向非线性映射；
+  - 中心区域按 `center_scale` 缩小；
+  - 外围在 `transition_ratio` 内平滑过渡回边界；
+  - 边界严格不动；
+  - 不使用反射填充、纯色填充、复制叶片、深度图、检测框或分割。
+
+### 5.2 非线性映射
+
+对每个输出像素：
+
+1. 计算它相对中心 `(cx, cy)` 的方向；
+2. 沿该方向求到图像矩形边界的距离 `R`，归一化 `t = r / R`；
+3. 用三次 Hermite 计算输入径向坐标 `M(t)`：
+
+```text
+M(0) = 0,  M(t0) = t0,
+M'(0) = 1 / center_scale,  M'(t0) = 1,
+t >= t0 时 M(t) = t
+```
+
+其中 `t0 = transition_ratio`。输出中心局部放大倍数为 `center_scale`，
+在 `t0` 处平滑回到恒等映射，边界 `M(1)=1`。
+
+4. `factor = M(t) / t`，映射回输入坐标；
+5. 构建时会检查：
+   - `M(t)` 严格单调（不允许折叠/镜像）；
+   - `M(0)=0`、`M(1)=1`；
+   - 边界像素映射误差；
+   - 越界像素数必须为 0（不使用边界填充）。
+
+### 5.3 参数
+
+| 等级 | center_scale |
+|---|---|
+| weak | 0.85 |
+| medium | 0.70 |
+| strong | 0.55 |
+
+YAML：
+
+```yaml
+distance:
+  nonlinear:
+    center: [0.5, 0.5]       # 归一化中心位置，可修改
+    transition_ratio: 0.7    # 过渡范围，可修改
+    interpolation: linear
+    border_mode: replicate   # 仅边界插值数值保护，不产生填充区域
+  levels:
+    weak:   {center_scale: 0.85, ...}
+    medium: {center_scale: 0.70, ...}
+    strong: {center_scale: 0.55, ...}
+```
+
+### 5.4 形变检查结果（重要）
+
+对本轮 8 张 3072×2048 图像的三档结果做了人工检查：
+
+- **weak（0.85）**：中心缩小很轻，果粒形状基本保持；长直棚架线有轻微弯曲。
+- **medium（0.70）**：可见中心缩小，部分果粒略呈椭圆，棚架线有一定弯曲。
+- **strong（0.55）**：**保留为失败案例**。多张图出现明显形变：
+  - 果粒被拉长/呈水滴状；
+  - 果梗、棚架线弯曲；
+  - 叶片局部拉伸。
+
+原因：
+
+- 径向映射在中心是均匀缩小，但过渡区的径向/切向局部尺度不同（Jacobian 各向异性），
+  圆会被拉成椭圆，直线会弯曲；
+- 默认映射中心是图像中心，而果穗多数不在图像中心，目标落在过渡区，形变更明显；
+- 没有检测框/分割，程序不能自动把映射中心对准果穗；`nonlinear.center` 只能
+  手工配置，不能自动对齐。
+
+本轮按工单保持 strong=0.55，**没有通过降低幅度来掩盖缺陷**。强档结果和 8 张对比图
+均保留，供人工检查。映射本身满足连续、单调、边界固定、无折叠/镜像的硬约束；
+形变属于形状保真度局限，不是坐标映射 bug。
 
 ---
 
@@ -215,55 +227,53 @@ source_kernel = kernel_length_ref * max(H, W) / reference_long_side
 
 ```text
 <output>/
-├── originals/                     # 原图参考（DNG 解码为 sRGB PNG）
+├── originals/
 ├── distance/
 ├── motion_blur/
 ├── augmentation_records.csv
 └── run_metadata.json
 ```
 
-原有 CSV 字段含义保持不变，新增列：
+本轮新增 CSV 列（原有字段含义保持不变）：
 
 | 列 | 含义 |
 |---|---|
-| `content_area_ratio` | 缩放内容面积 / 原图面积（distance） |
-| `padding_area_ratio` | 填充面积 / 原图面积（distance） |
-| `padding_blur_sigma` | 填充区实际高斯模糊 sigma（distance） |
-| `feather_sigma` | 内容/填充交界羽化 sigma（distance） |
-| `source_long_side` | 运动模糊源图最长边（motion_blur） |
-| `reference_long_side` | 参考分辨率最长边，默认 640 |
-| `kernel_length_ref` | 参考分辨率下的模糊长度 |
-| `kernel_length_ref_effective` | 实际整数核反算的等效参考长度 |
-| `laplacian_variance_ratio` | 模糊后 / 前 Laplacian 方差比（motion_blur） |
+| `center_x` / `center_y` | nonlinear_scale 归一化中心 |
+| `center_scale` | 中心缩放比例 |
+| `transition_ratio` | 过渡范围 |
+| `mapping_monotonic` | 径向映射是否严格单调 |
+| `boundary_max_error_px` | 边界映射最大误差 |
+| `out_of_bounds_pixels` | 映射越界像素数（必须为 0） |
+| `kernel_center_offset_px` | 卷积核质心到几何中心距离 |
+| `kernel_centroid_to_anchor_px` | 卷积核质心到 anchor 距离 |
+| `direction_seed` | 运动方向子种子（同图四等级相同） |
 
-原有 `kernel_length` 仍表示源图实际卷积核长度；distance 的 `method` 由
-`distance_scale` 更名为 `scale_generalization`，字段含义不变。
-
-CSV 使用 `utf-8-sig` 编码，方便 Excel 打开。
+`kernel_length` 仍表示源图实际卷积核长度；`method` 现在为
+`scale_pad` / `nonlinear_scale` / `motion_blur`。
 
 ---
 
 ## 7. 可复现性
 
-- 全部随机数使用 `numpy.random.Generator`；
-- 子种子由 blake2b(global_seed | 相对路径 | 模块 | 等级) 生成；
-- 不使用 Python 内置 `hash()`；
+- 随机数使用 `numpy.random.Generator`；
+- 图片/模块/等级子种子由 blake2b 生成；
+- 运动方向子种子不包含等级，保证同图四等级方向一致；
 - 相同图片、YAML、种子重复运行，输出逐像素一致；
-- `test_end_to_end_and_reproducible` 和固定 seed 测试覆盖该行为。
+- 测试覆盖固定 seed 复现和 runner 端到端复现。
 
 ---
 
 ## 8. 质量检查
 
-每次增强后检查并写入记录（只报警，不删除）：
+每次增强后检查并记录（只报警，不删除）：
 
-- 输出尺寸是否与原图一致；
-- 三通道 RGB、`uint8`；
-- 是否存在 NaN / Inf；
+- 输出尺寸、RGB 三通道、`uint8`；
+- NaN / Inf；
 - 过曝/欠曝比例；
 - 边缘纯黑像素比例；
-- distance 的 `padding_area_ratio > 20%` 追加 warning；
-- motion_blur 记录 Laplacian variance ratio（不设自动阈值）。
+- distance 填充面积超过 20% 时追加 warning（nonlinear_scale 无填充，
+  `padding_area_ratio=0`）；
+- motion_blur 记录 Laplacian variance ratio，不自动判定通过/失败。
 
 ---
 
@@ -273,39 +283,49 @@ CSV 使用 `utf-8-sig` 编码，方便 Excel 打开。
 python -m unittest discover -s tests -v
 ```
 
-当前 **14 项测试全部通过**，覆盖：
+当前 **22 项测试全部通过**，覆盖：
 
-- distance 三等级填充面积计算、`blurred_reflect` 尺寸/dtype、内容清晰/填充模糊、
-  羽化实际执行、固定 seed 复现、>20% padding warning、原图不被修改；
-- motion_blur 参考分辨率换算、3072×2048 与 4000×3000 等效模糊长度一致、
-  三等级递增、linear/shake_like 可运行、固定 seed 复现、原图不被修改；
-- runner 新 CSV 字段、Laplacian variance ratio、端到端可复现；
-- 图片读取与质量检查基础项。
+- 运动模糊：3/6/10/15 参考长度、源图分辨率换算、同图四等级方向一致、
+  不同图片方向不同、核归一化/居中、3072×2048 与 4000×3000 等效长度一致、
+  固定 seed 复现、原图不被修改；
+- nonlinear_scale：三档中心缩放、映射严格单调、边界固定、无越界/填充、
+  中心与过渡参数可配置、固定 seed 复现、原图不被修改；
+- scale_pad 基准：填充面积、blurred_reflect、reflect/replicate、warning；
+- runner：新 CSV 字段、extreme 只跑 motion_blur、端到端复现。
 
 ---
 
-## 10. 本轮样例结果
+## 10. 本轮结果
 
-`results/phase1_optimized_bmp/`：
+`results/phase2_round2/`：
 
 - 输入：8 张 3072×2048 BMP（来自
   `F:\grape_dataset_pipeline\grape_data_collection\reference_images`）；
-- 8 张图 × 3 等级 × 2 模块 = **48 张增强图**；
-- **8 张原图参考 PNG**；
-- `augmentation_records.csv` 共 48 行，全部 `quality_status=ok`；
-- `comparison/` 下 8 张对比拼图（原图 + distance 三档 + motion_blur 三档）。
+- **32 张运动模糊**：8 图 × 4 等级；
+- **24 张非线性尺度**：8 图 × 3 等级；
+- 8 张原图参考 PNG；
+- `augmentation_records.csv` 共 56 行，全部 `quality_status=ok`；
+- 对比图：
+  - `comparison/motion_blur/`：原图 + weak/medium/strong/extreme；
+  - `comparison/nonlinear_scale/`：原图 + weak/medium/strong；
+  - `comparison/nonlinear_scale/_strong_montage.jpg`：8 张 strong 汇总。
 
-仓库不包含 8 张 BMP 原始文件；`originals/` 保留了解码后的 PNG 参考，
-CSV 的 `original_path`/`output_path` 记录了本地实际路径。第一轮
-`results/phase1_two_modules/` 作为历史结果保留（reflect 填充、旧参数）。
+运动模糊核长实际值（3072×2048）：weak 14、medium 29、strong 48、extreme 72；
+同图四等级 angle 完全一致。Laplacian ratio 均值：
+weak 0.080、medium 0.048、strong 0.037、extreme 0.032。
+
+非线性映射检查：所有 24 张 `mapping_monotonic=True`、
+`boundary_max_error_px=0.0`、`out_of_bounds_pixels=0`、`padding_area_ratio=0.0`。
+
+BMP 原始文件不在仓库中；`originals/` 保留解码后的 PNG 参考。
 
 ---
 
 ## 11. 未实现 / 限制
 
-- 只实现 `distance` 和 `motion_blur`；
-- distance 不是真实的 3D 距离/透视模拟；
-- `blurred_reflect` 的填充区是合成模糊背景，不保证与真实远处背景一致；
-- motion_blur 第一轮只启用 `linear`，`shake_like` 仅保留源码；
-- 不批量处理整个数据集，不把增强图并入正式训练集；
-- 不引入深度学习模型，不修改原始图片。
+- 不实现 SAM2、Grounding DINO、RGB-D 重投影、生成式图像外扩；
+- 运动模糊只做线性核，不做复杂相机轨迹；extreme 仅测试；
+- nonlinear_scale 的 strong 档存在果粒/棚架形变，已保留失败案例并说明；
+- nonlinear_scale 的中心位置需要手工配置，不能自动对准果穗（无检测/分割）；
+- 不批量处理全量数据集，不并入正式训练集；
+- 不修改原始图片。

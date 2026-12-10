@@ -1,38 +1,29 @@
 """尺度泛化（Scale Generalization，模块名 distance）。
 
-说明
-----
-本模块通过在图像平面上缩小整幅内容，改变果穗在画面中的表观尺度。
-它**不是**真实的 3D 距离、透视或相机位姿模拟，也不改变拍摄几何关系；
-仅作为一种图像平面上的尺度泛化手段。
+本模块包含两种方法：
 
-处理流程
---------
-1. 按 scale_range 缩小整幅图像（cv2.INTER_AREA）；
-2. 把缩小后的内容放回与原图同尺寸的画布；
-3. 填充方式：
-   - blurred_reflect（默认）：先做 BORDER_REFLECT_101 反射，再对填充
-     区域做高斯模糊；缩放内容保持清晰；内容与填充交界做羽化；
-   - reflect：BORDER_REFLECT_101，不模糊；
-   - replicate：边缘拉伸，不模糊；
-4. 加入很小范围的平移；
-5. 输出尺寸、通道数与 dtype 与原图完全一致。
+1. **scale_pad**（原有基准）
+   - 整幅图缩小后放回原尺寸画布；
+   - 支持 reflect / replicate / blurred_reflect 填充；
+   - blurred_reflect 对填充区模糊，并对内容/填充交界羽化。
 
-blurred_reflect 的实现
-----------------------
-- 先由缩小图生成整幅反射画布；
-- 对整幅画布做 GaussianBlur 得到模糊背景；
-- 把清晰缩小图贴回内容矩形；
-- 用羽化后的 alpha 蒙版混合“清晰内容”和“模糊背景”，
-  避免拼接处出现硬边。
+2. **nonlinear_scale**（新增，基于 cv2.remap）
+   - 图像中心区域按 center_scale 缩小；
+   - 以中心为极点，径向坐标在 transition_ratio 内用三次 Hermite 平滑过渡，
+     过渡区把外围内容平滑拉伸回边界；
+   - 图像边界严格保持不动；
+   - 映射连续、单调，构建时会检查，不允许折叠或镜像；
+   - 不依赖反射填充、纯色填充、深度图、检测框或分割。
+
+两者都是图像平面上的尺度泛化，**不是**真实 3D 距离/透视/相机位姿模拟。
 
 接口
 ----
 apply(image, params, rng) -> (augmented_image, applied_params)
 
 image : np.ndarray, RGB, uint8
-params: 当前等级（weak/medium/strong）的 YAML 配置
-rng   : numpy.random.Generator
+params: 当前等级配置；params["method"] 选择 scale_pad / nonlinear_scale
+rng   : numpy.random.Generator（nonlinear_scale 为确定性映射，不使用随机数）
 """
 
 from __future__ import annotations
@@ -50,6 +41,18 @@ _INTERPOLATIONS = {
     "linear": cv2.INTER_LINEAR,
     "cubic": cv2.INTER_CUBIC,
     "lanczos": cv2.INTER_LANCZOS4,
+}
+
+_REMAP_INTERPOLATIONS = {
+    "nearest": cv2.INTER_NEAREST,
+    "linear": cv2.INTER_LINEAR,
+    "cubic": cv2.INTER_CUBIC,
+    "lanczos": cv2.INTER_LANCZOS4,
+}
+
+_REMAP_BORDER_MODES = {
+    # 映射本身始终在图像内；replicate 仅用于边界像素双线性插值的数值保护
+    "replicate": cv2.BORDER_REPLICATE,
 }
 
 
@@ -75,7 +78,6 @@ def _blurred_reflect_composite(
     feather_sigma: float,
 ) -> np.ndarray:
     """反射填充 + 填充区模糊 + 内容/填充交界羽化。"""
-    # 1) 整幅反射画布（与目标尺寸一致）
     reflected = cv2.copyMakeBorder(
         resized,
         top,
@@ -84,23 +86,18 @@ def _blurred_reflect_composite(
         right,
         cv2.BORDER_REFLECT_101,
     )
-
-    # 2) 填充区域模糊；内容区域稍后会被清晰内容覆盖
     background = cv2.GaussianBlur(reflected, (0, 0), padding_blur_sigma)
 
-    # 3) 清晰内容画布：内容矩形外先填模糊背景，避免羽化时压暗背景
     sharp = background.copy()
     h, w = sharp.shape[:2]
     new_h = h - top - bottom
     new_w = w - left - right
     sharp[top : top + new_h, left : left + new_w] = resized
 
-    # 4) 羽化蒙版：内容矩形内为 1，外为 0，高斯模糊后形成过渡带
     alpha = np.zeros((h, w), dtype=np.float32)
     alpha[top : top + new_h, left : left + new_w] = 1.0
     alpha = cv2.GaussianBlur(alpha, (0, 0), feather_sigma)
 
-    # 5) alpha 混合：内容内部 alpha≈1 保持清晰；外部 alpha≈0 保留模糊背景
     a = alpha[..., None]
     out = (
         background.astype(np.float32) * (1.0 - a)
@@ -109,17 +106,13 @@ def _blurred_reflect_composite(
     return np.clip(out + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
-def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
-    """对整幅图像做尺度缩放、填充与轻微平移。"""
-    if image.ndim != 3 or image.shape[2] != 3:
-        raise ValueError(f"distance 需要 HxWx3 的 RGB 图像，实际形状: {image.shape}")
-    if image.dtype != np.uint8:
-        raise ValueError(f"distance 需要 uint8 图像，实际 dtype: {image.dtype}")
-
+def _apply_scale_pad(
+    image: np.ndarray, params: dict, rng: np.random.Generator
+):
+    """原有基准：整幅缩放 + 填充 + 轻微平移。"""
     h, w = image.shape[:2]
 
     scale = _sample_range(rng, params["scale_range"], "scale_range")
-    # 本模块只做缩小；保留极小值防止退化
     scale = float(np.clip(scale, 0.05, 1.0))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
@@ -138,11 +131,8 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     shift_x = shift_x_ratio * w
     shift_y = shift_y_ratio * h
 
-    # 相对于“居中放置”的偏移，单位像素
     left = int(round((w - new_w) / 2.0 + shift_x))
     top = int(round((h - new_h) / 2.0 + shift_y))
-
-    # 保证四边 margin 非负，并且拼回后尺寸严格等于原图
     left = min(max(left, 0), w - new_w)
     top = min(max(top, 0), h - new_h)
     right = w - new_w - left
@@ -189,7 +179,6 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
             _PADDING_MODES[padding_mode],
         )
 
-    # 防御性检查：尺寸必须还原
     if out.shape[:2] != (h, w):
         raise RuntimeError(f"distance 输出尺寸异常: {out.shape[:2]} != {(h, w)}")
     if out.dtype != np.uint8:
@@ -201,16 +190,13 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     offset_y = top - centered_top
 
     applied = {
-        "method": "scale_generalization",
-        # 实际执行后的缩放（考虑取整）
+        "method": "scale_pad",
         "scale_factor": round(new_w / w, 6),
         "scale_factor_y": round(new_h / h, 6),
         "requested_scale": round(scale, 6),
         "content_size": [int(new_w), int(new_h)],
-        # 内容与填充的面积占比（几何面积，不含羽化过渡带）
         "content_area_ratio": round(content_area_ratio, 6),
         "padding_area_ratio": round(padding_area_ratio, 6),
-        # 实际平移量（像素），相对于居中位置
         "offset_x": round(float(offset_x), 3),
         "offset_y": round(float(offset_y), 3),
         "offset_x_ratio": round(float(offset_x / w), 6),
@@ -232,3 +218,229 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
         "output_size": [int(w), int(h)],
     }
     return out, applied
+
+
+def _radial_mapping(
+    t: np.ndarray, scale: float, transition: float
+) -> np.ndarray:
+    """径向输入坐标 M(t)，t 为输出半径 / 边界距离。
+
+    在 [0, t0] 上使用三次 Hermite：
+        M(0) = 0, M(t0) = t0,
+        M'(0) = 1 / scale, M'(t0) = 1
+    t >= t0 时 M(t) = t（边界恒等映射）。
+
+    t0 = transition。对于 0.25 < scale <= 1 且 0 < t0 <= 1，M 严格单调。
+    """
+    t = np.asarray(t, dtype=np.float64)
+    t0 = float(transition)
+    q = np.clip(t / t0, 0.0, 1.0)
+    h10 = q**3 - 2.0 * q**2 + q
+    h01 = -2.0 * q**3 + 3.0 * q**2
+    h11 = q**3 - q**2
+    mapped = t0 * (h10 / scale + h01 + h11)
+    return np.where(t < t0, mapped, t)
+
+
+def _build_nonlinear_maps(
+    height: int,
+    width: int,
+    center: tuple[float, float],
+    scale: float,
+    transition: float,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """构建 cv2.remap 的连续、单调、边界固定的径向映射。"""
+    cx = float(center[0]) * (width - 1)
+    cy = float(center[1]) * (height - 1)
+
+    xs = np.arange(width, dtype=np.float32)
+    ys = np.arange(height, dtype=np.float32)
+    dx, dy = np.meshgrid(xs - cx, ys - cy)
+    r = np.sqrt(dx * dx + dy * dy)
+
+    eps = 1e-6
+    tx = np.full((height, width), np.inf, dtype=np.float32)
+    ty = np.full((height, width), np.inf, dtype=np.float32)
+
+    pos_x = dx > eps
+    neg_x = dx < -eps
+    tx[pos_x] = r[pos_x] * (width - 1 - cx) / dx[pos_x]
+    tx[neg_x] = r[neg_x] * (0.0 - cx) / dx[neg_x]
+
+    pos_y = dy > eps
+    neg_y = dy < -eps
+    ty[pos_y] = r[pos_y] * (height - 1 - cy) / dy[pos_y]
+    ty[neg_y] = r[neg_y] * (0.0 - cy) / dy[neg_y]
+
+    boundary = np.minimum(tx, ty)
+    t = np.divide(r, boundary, out=np.zeros_like(r), where=boundary > 0)
+    np.clip(t, 0.0, 1.0, out=t)
+
+    mapped = _radial_mapping(t, scale, transition).astype(np.float32)
+    # 映射因子：输入半径 / 输出半径
+    factor = np.divide(
+        mapped,
+        t,
+        out=np.full_like(t, 1.0 / scale, dtype=np.float32),
+        where=t > 1e-8,
+    )
+    map_x = (cx + dx * factor).astype(np.float32)
+    map_y = (cy + dy * factor).astype(np.float32)
+
+    # 单调性检查：绝不允许折叠
+    t_probe = np.linspace(0.0, 1.0, 4097)
+    mapped_probe = _radial_mapping(t_probe, scale, transition)
+    if not np.all(np.diff(mapped_probe) > 0.0):
+        raise ValueError(
+            "nonlinear_scale 径向映射不是严格单调的；"
+            f"请检查 center_scale={scale} 与 transition_ratio={transition}"
+        )
+    if abs(float(mapped_probe[0])) > 1e-9 or abs(
+        float(mapped_probe[-1]) - 1.0
+    ) > 1e-9:
+        raise ValueError("nonlinear_scale 映射端点必须满足 M(0)=0, M(1)=1")
+
+    # 边界必须严格不动
+    boundary_error = max(
+        float(np.max(np.abs(map_x[0, :] - np.arange(width)))),
+        float(np.max(np.abs(map_x[-1, :] - np.arange(width)))),
+        float(np.max(np.abs(map_y[:, 0] - np.arange(height)))),
+        float(np.max(np.abs(map_y[:, -1] - np.arange(height)))),
+        float(np.max(np.abs(map_y[0, :]))),
+        float(np.max(np.abs(map_y[-1, :] - (height - 1)))),
+        float(np.max(np.abs(map_x[:, 0]))),
+        float(np.max(np.abs(map_x[:, -1] - (width - 1)))),
+    )
+
+    # 不允许依赖边界外采样/填充
+    tolerance = 1e-3
+    oob = int(
+        np.count_nonzero(
+            (map_x < -tolerance)
+            | (map_x > width - 1 + tolerance)
+            | (map_y < -tolerance)
+            | (map_y > height - 1 + tolerance)
+        )
+    )
+    if oob:
+        raise RuntimeError(
+            f"nonlinear_scale 映射越界像素数={oob}，拒绝使用边界填充"
+        )
+    np.clip(map_x, 0.0, width - 1, out=map_x)
+    np.clip(map_y, 0.0, height - 1, out=map_y)
+
+    stats = {
+        "mapping_monotonic": True,
+        "boundary_max_error_px": round(boundary_error, 6),
+        "out_of_bounds_pixels": oob,
+        "center_px": [round(cx, 3), round(cy, 3)],
+    }
+    return map_x, map_y, stats
+
+
+def _apply_nonlinear_scale(image: np.ndarray, params: dict):
+    """非线性尺度泛化：中心缩小、外围平滑过渡、边界固定。"""
+    h, w = image.shape[:2]
+    nonlinear = params.get("nonlinear", {}) or {}
+
+    center = nonlinear.get("center", params.get("center", [0.5, 0.5]))
+    if not (isinstance(center, (list, tuple, np.ndarray)) and len(center) == 2):
+        raise ValueError(f"nonlinear_scale center 必须是 [x, y]，实际为: {center!r}")
+    center_x, center_y = float(center[0]), float(center[1])
+    if not (0.0 < center_x < 1.0 and 0.0 < center_y < 1.0):
+        raise ValueError(
+            f"nonlinear_scale center 必须在 (0,1) 内，实际为: {center!r}"
+        )
+
+    try:
+        scale = float(params["center_scale"])
+    except KeyError as exc:
+        raise ValueError("nonlinear_scale 需要 center_scale 参数") from exc
+    if not (0.0 < scale <= 1.0):
+        raise ValueError(f"center_scale 必须在 (0,1] 内，实际为: {scale}")
+
+    transition = float(
+        nonlinear.get(
+            "transition_ratio", params.get("transition_ratio", 0.7)
+        )
+    )
+    if not (0.0 < transition <= 1.0):
+        raise ValueError(
+            f"transition_ratio 必须在 (0,1] 内，实际为: {transition}"
+        )
+
+    interp_name = str(
+        nonlinear.get("interpolation", params.get("interpolation", "linear"))
+    ).lower()
+    if interp_name not in _REMAP_INTERPOLATIONS:
+        raise ValueError(
+            f"不支持的 nonlinear interpolation: {interp_name!r}，"
+            f"可选 {sorted(_REMAP_INTERPOLATIONS)}"
+        )
+    border_name = str(nonlinear.get("border_mode", "replicate")).lower()
+    if border_name not in _REMAP_BORDER_MODES:
+        raise ValueError(
+            f"不支持的 nonlinear border_mode: {border_name!r}；"
+            "映射必须保持在图像内，仅允许 replicate 数值保护"
+        )
+
+    map_x, map_y, stats = _build_nonlinear_maps(
+        h, w, (center_x, center_y), scale, transition
+    )
+
+    out = cv2.remap(
+        image,
+        map_x,
+        map_y,
+        interpolation=_REMAP_INTERPOLATIONS[interp_name],
+        borderMode=_REMAP_BORDER_MODES[border_name],
+    )
+    if out.shape != image.shape:
+        raise RuntimeError(
+            f"nonlinear_scale 输出尺寸异常: {out.shape} != {image.shape}"
+        )
+    if out.dtype != np.uint8:
+        out = np.clip(out, 0, 255).astype(np.uint8)
+
+    applied = {
+        "method": "nonlinear_scale",
+        "center": [center_x, center_y],
+        "center_px": stats["center_px"],
+        "center_scale": round(scale, 6),
+        "transition_ratio": round(transition, 6),
+        "mapping_monotonic": bool(stats["mapping_monotonic"]),
+        "boundary_max_error_px": stats["boundary_max_error_px"],
+        "out_of_bounds_pixels": int(stats["out_of_bounds_pixels"]),
+        "interpolation": interp_name,
+        "border_mode": border_name,
+        # 复用 CSV 的尺度字段
+        "scale_factor": round(scale, 6),
+        "scale_factor_y": round(scale, 6),
+        # 非线性映射没有填充区
+        "padding_mode": "none",
+        "content_area_ratio": 1.0,
+        "padding_area_ratio": 0.0,
+        "padding_blur_sigma": 0.0,
+        "feather_sigma": 0.0,
+        "input_size": [int(w), int(h)],
+        "output_size": [int(w), int(h)],
+    }
+    return out, applied
+
+
+def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
+    """按 params['method'] 选择 scale_pad 或 nonlinear_scale。"""
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError(f"distance 需要 HxWx3 的 RGB 图像，实际形状: {image.shape}")
+    if image.dtype != np.uint8:
+        raise ValueError(f"distance 需要 uint8 图像，实际 dtype: {image.dtype}")
+
+    method = str(params.get("method", "scale_pad")).lower()
+    if method in ("scale_pad", "scale_generalization"):
+        return _apply_scale_pad(image, params, rng)
+    if method == "nonlinear_scale":
+        return _apply_nonlinear_scale(image, params)
+    raise ValueError(
+        f"不支持的 distance method: {method!r}，"
+        "可选 ['scale_pad', 'nonlinear_scale']"
+    )

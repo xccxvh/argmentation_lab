@@ -1,39 +1,30 @@
 """运动模糊泛化（Motion Blur Generalization）。
 
-目的
-----
-小车速度约 0.5 m/s，果园路面不平整，图像会出现轻微、方向不完全固定的
-动态模糊。本模块只做轻到中度模糊，避免把果穗拖成无法辨认的亮带。
-
-参考分辨率换算
---------------
-卷积核不再直接使用原图像素单位，而是使用“参考分辨率下的模糊长度”：
+本版使用 640 参考分辨率定义模糊长度：
 
     source_kernel = kernel_length_ref * max(H, W) / reference_long_side
 
-其中：
-- kernel_length_ref 是在 reference_long_side（默认 640，对齐 YOLO 输入）下
-  期望的模糊长度；
-- 在源图上生成卷积核时按图像最长边自动放大，保证图像缩放到 640 后仍具有
-  可比较的模糊强度。
+- weak    : 3 px @ 640
+- medium  : 6 px @ 640
+- strong  : 10 px @ 640
+- extreme : 15 px @ 640（仅测试）
 
-两种模式
---------
-linear
-    构造一条长度约为 source_kernel 的直线，按 angle 旋转后归一化，
-    再用 cv2.filter2D 做方向卷积。angle=0° 表示水平方向。
+同一张图片的四个等级共用同一个运动方向；不同图片的方向独立随机。
+方向由 runner 提供的 direction_seed 决定，子种子只包含图片路径而不包含等级。
 
-shake_like
-    构造一条由 3~4 段短折线组成的轻微不规则轨迹（每段方向在主方向上
-    有 ±shake_jitter_deg 抖动），作为卷积核。算法源码保留；本轮 YAML
-    三个等级统一使用 linear，不启用 shake_like。
+卷积核检查
+----------
+- 核权重和为 1（误差 1e-5 内，否则报错）；
+- 计算核质心到几何中心的偏移、质心到 filter2D anchor 的偏移；
+- 使用核质心四舍五入后的位置作为 filter2D anchor，尽量保证居中。
 
-接口
-----
-apply(image, params, rng) -> (augmented_image, applied_params)
+只实现线性运动模糊；不做复杂相机轨迹模拟。
+shake_like 源码保留，但本轮 YAML 四个等级均使用 linear。
 """
 
 from __future__ import annotations
+
+import math
 
 import cv2
 import numpy as np
@@ -56,10 +47,9 @@ def _sample_range(rng: np.random.Generator, value, name: str) -> float:
 
 
 def _sample_angle(params: dict, rng: np.random.Generator) -> float:
-    """支持两种配置：
-    - angle: [low, high]         在单个角度带内均匀采样
-    - angle_bands: [[a,b],[c,d]] 先随机选一个角度带，再在带内采样
-    """
+    """角度采样：direction_range / angle_bands / angle。"""
+    if "direction_range" in params:
+        return _sample_range(rng, params["direction_range"], "direction_range")
     if "angle_bands" in params:
         bands = params["angle_bands"]
         if not bands:
@@ -71,7 +61,7 @@ def _sample_angle(params: dict, rng: np.random.Generator) -> float:
         return float(rng.uniform(float(band[0]), float(band[1])))
     if "angle" in params:
         return _sample_range(rng, params["angle"], "angle")
-    raise ValueError("motion_blur 需要 angle 或 angle_bands 参数")
+    raise ValueError("motion_blur 需要 direction_range / angle_bands / angle 参数")
 
 
 def _sample_mode(params: dict, rng: np.random.Generator) -> str:
@@ -108,7 +98,6 @@ def _crop_and_normalize(kernel: np.ndarray) -> np.ndarray:
 def _linear_kernel(length: int, angle_deg: float):
     """长度 length 的直线，绕中心旋转 angle_deg。"""
     length = max(3, int(length))
-    # 画布需容纳任意角度下的线段
     size = int(np.ceil(length * np.sqrt(2.0))) + 1
     if size % 2 == 0:
         size += 1
@@ -153,7 +142,7 @@ def _shake_kernel(
     center = size // 2
     kernel = np.zeros((size, size), dtype=np.float32)
 
-    n_steps = int(rng.integers(3, 5))  # 3 或 4 段
+    n_steps = int(rng.integers(3, 5))
     step_len = length / float(n_steps - 1)
     pts = [(float(center), float(center))]
     step_angles = []
@@ -175,14 +164,45 @@ def _shake_kernel(
             lineType=cv2.LINE_AA,
         )
 
-    # 轻微软化，让折线轨迹更接近真实抖动，而不是硬折线
     kernel = cv2.GaussianBlur(kernel, (3, 3), 0.6)
     cropped = _crop_and_normalize(kernel)
     return cropped, n_steps, step_angles, jitter_deg
 
 
+def _kernel_metrics(kernel: np.ndarray) -> dict:
+    """检查归一化与居中，并返回质心 anchor。"""
+    total = float(kernel.sum())
+    if abs(total - 1.0) > 1e-5:
+        raise RuntimeError(
+            f"卷积核归一化异常: sum={total:.8f}，应为 1"
+        )
+
+    h, w = kernel.shape
+    ys, xs = np.indices(kernel.shape)
+    cy = float((ys * kernel).sum() / total)
+    cx = float((xs * kernel).sum() / total)
+    geo_y = (h - 1) / 2.0
+    geo_x = (w - 1) / 2.0
+    center_offset = float(math.hypot(cy - geo_y, cx - geo_x))
+
+    anchor_x = min(max(int(round(cx)), 0), w - 1)
+    anchor_y = min(max(int(round(cy)), 0), h - 1)
+    centroid_to_anchor = float(
+        math.hypot(cx - anchor_x, cy - anchor_y)
+    )
+
+    return {
+        "kernel_sum": round(total, 8),
+        "kernel_center_offset_px": round(center_offset, 6),
+        "kernel_centroid_to_anchor_px": round(centroid_to_anchor, 6),
+        "anchor_x": anchor_x,
+        "anchor_y": anchor_y,
+        "centroid": [round(cx, 6), round(cy, 6)],
+    }
+
+
 def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
-    """对 RGB uint8 图像做一次轻微运动模糊。"""
+    """对 RGB uint8 图像做一次线性运动模糊。"""
     if image.ndim != 3 or image.shape[2] != 3:
         raise ValueError(f"motion_blur 需要 HxWx3 的 RGB 图像，实际形状: {image.shape}")
     if image.dtype != np.uint8:
@@ -207,7 +227,18 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     if kernel_length_ref <= 0:
         raise ValueError(f"kernel_length_ref 必须为正数: {kernel_length_ref}")
 
-    # 参考分辨率 -> 源图像素
+    # 同一张图片不同等级共用方向：direction_seed 不含等级
+    direction_seed = params.get("direction_seed")
+    if direction_seed is not None:
+        dir_rng = np.random.default_rng(int(direction_seed))
+        direction_range = params.get("direction_range", [0, 180])
+        sampled_angle = _sample_range(
+            dir_rng, direction_range, "direction_range"
+        )
+    else:
+        sampled_angle = _sample_angle(params, rng)
+    angle = sampled_angle % 180.0
+
     source_kernel_float = (
         kernel_length_ref * float(source_long_side) / float(reference_long_side)
     )
@@ -215,9 +246,6 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
     kernel_length_ref_effective = (
         source_length * float(reference_long_side) / float(source_long_side)
     )
-
-    sampled_angle = _sample_angle(params, rng)
-    angle = sampled_angle % 180.0
 
     if mode == "linear":
         kernel = _linear_kernel(source_length, angle)
@@ -233,6 +261,9 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
             "shake_jitter_deg": float(jitter_deg),
         }
 
+    metrics = _kernel_metrics(kernel)
+    anchor = (metrics["anchor_x"], metrics["anchor_y"])
+
     border_mode = str(params.get("border_mode", "reflect")).lower()
     if border_mode not in _BORDER_MODES:
         raise ValueError(
@@ -243,6 +274,7 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
         image,
         ddepth=-1,
         kernel=kernel,
+        anchor=anchor,
         borderType=_BORDER_MODES[border_mode],
     )
     if out.shape != image.shape:
@@ -256,22 +288,27 @@ def apply(image: np.ndarray, params: dict, rng: np.random.Generator):
         "method": "motion_blur",
         "blur_type": "motion_blur",
         "mode": mode,
-        # 参考分辨率下的模糊长度（采样值）
         "kernel_length_ref": round(float(kernel_length_ref), 4),
-        # 源图上的实际卷积核长度（整数像素）
         "kernel_length": int(source_length),
-        # 由参考长度换算出的源图像素浮点值，便于审计
         "source_kernel_length_float": round(float(source_kernel_float), 4),
-        # 实际整数核反算回参考分辨率的等效长度
         "kernel_length_ref_effective": round(
             float(kernel_length_ref_effective), 4
         ),
         "reference_long_side": int(reference_long_side),
         "source_long_side": int(source_long_side),
+        "direction_seed": (
+            int(direction_seed) if direction_seed is not None else None
+        ),
+        "direction_range": params.get("direction_range"),
         "angle": round(float(angle), 3),
         "sampled_angle": round(float(sampled_angle), 3),
         "kernel_size": [int(kernel.shape[0]), int(kernel.shape[1])],
-        "kernel_sum": round(float(kernel.sum()), 6),
+        "kernel_sum": metrics["kernel_sum"],
+        "kernel_center_offset_px": metrics["kernel_center_offset_px"],
+        "kernel_centroid_to_anchor_px": metrics[
+            "kernel_centroid_to_anchor_px"
+        ],
+        "kernel_anchor": [metrics["anchor_x"], metrics["anchor_y"]],
         "border_mode": border_mode,
         "input_size": [int(w), int(h)],
         "output_size": [int(w), int(h)],

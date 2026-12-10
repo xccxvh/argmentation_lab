@@ -13,3 +13,4 @@ input_samples/
 
 # 本地工单文件
 /任务一.txt
+results/*.zip
