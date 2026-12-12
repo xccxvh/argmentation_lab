@@ -16,7 +16,7 @@ import math
 import cv2
 import numpy as np
 
-ALGORITHM_VERSION = 1
+ALGORITHM_VERSION = 2
 _SUPPORT_MAX = 0.65
 _ZERO_CUTOFF = 1.0 / 255.0
 _MIN_MASK_SIDE = 8
@@ -109,6 +109,12 @@ def _sample_geometry(
     sigma_range = _validate_pair(
         params.get("sigma_ratio"), "sigma_ratio", lower=0.0, upper=1.0
     )
+    radius_range = _validate_pair(
+        params.get("leaf_radius_ratio", [0.14, 0.24]),
+        "leaf_radius_ratio",
+        lower=0.0,
+        upper=1.0,
+    )
     branch_probability = _finite(
         params.get("branch_probability"), "branch_probability"
     )
@@ -118,9 +124,36 @@ def _sample_geometry(
             f"{branch_probability}"
         )
 
-    center_x = float(mask_rng.uniform(0.15 * w, 0.85 * w))
-    center_y = float(mask_rng.uniform(0.15 * h, 0.85 * h))
-    axis_deg = float(mask_rng.uniform(0.0, 180.0))
+    # 约三分之一候选从画面边缘伸入，其余在中心区域
+    edge_entry = float(mask_rng.random()) < (1.0 / 3.0)
+    if edge_entry:
+        side = int(mask_rng.integers(0, 4))
+        edge_distance = float(mask_rng.uniform(0.06 * D, 0.14 * D))
+        along = float(mask_rng.uniform(0.20, 0.80))
+        if side == 0:  # left
+            center_x = edge_distance
+            center_y = along * h
+            normal_deg = 0.0
+        elif side == 1:  # right
+            center_x = (w - 1) - edge_distance
+            center_y = along * h
+            normal_deg = 180.0
+        elif side == 2:  # top
+            center_x = along * w
+            center_y = edge_distance
+            normal_deg = 90.0
+        else:  # bottom
+            center_x = along * w
+            center_y = (h - 1) - edge_distance
+            normal_deg = 270.0
+        axis_deg = (
+            normal_deg + float(mask_rng.uniform(-35.0, 35.0))
+        ) % 180.0
+    else:
+        center_x = float(mask_rng.uniform(0.15 * w, 0.85 * w))
+        center_y = float(mask_rng.uniform(0.15 * h, 0.85 * h))
+        axis_deg = float(mask_rng.uniform(0.0, 180.0))
+
     theta = math.radians(axis_deg)
     u = np.array([math.cos(theta), math.sin(theta)], dtype=np.float64)
     n = np.array([-math.sin(theta), math.cos(theta)], dtype=np.float64)
@@ -139,26 +172,29 @@ def _sample_geometry(
     polygons = []
     for i in range(leaf_count):
         axial = float(axial_positions[i]) + float(
-            mask_rng.uniform(-0.04 * D, 0.04 * D)
+            mask_rng.uniform(-0.025 * D, 0.025 * D)
         )
         side = -1.0 if i % 2 == 0 else 1.0
         normal_offset = side * float(mask_rng.uniform(0.04 * D, 0.16 * D))
         leaf_center = cluster + u * axial + n * normal_offset
 
-        semi_major = float(mask_rng.uniform(0.14 * D, 0.24 * D))
+        semi_major = float(
+            mask_rng.uniform(radius_range[0], radius_range[1]) * D
+        )
         semi_minor = float(mask_rng.uniform(0.45, 0.75)) * semi_major
         leaf_rotation = theta + math.radians(
             side * float(mask_rng.uniform(25.0, 65.0))
         )
-        phase = float(mask_rng.uniform(0.0, 2.0 * math.pi))
+        delta = float(mask_rng.uniform(-0.35, 0.35))
 
         points = []
-        for k in range(16):
-            phi = 2.0 * math.pi * k / 16.0
+        for k in range(32):
+            phi = 2.0 * math.pi * k / 32.0
             rho = (
                 1.0
-                + 0.10 * math.cos(5.0 * phi + phase)
-                + float(mask_rng.uniform(-0.08, 0.08))
+                + 0.12 * math.cos(5.0 * phi + delta)
+                + 0.07 * math.cos(phi)
+                + float(mask_rng.uniform(-0.035, 0.035))
             )
             px = semi_major * rho * math.cos(phi)
             py = semi_minor * rho * math.sin(phi)
@@ -182,7 +218,7 @@ def _sample_geometry(
                 [int(round(point[0])), int(round(point[1]))]
             )
         branch_width = max(
-            1, int(round(float(mask_rng.uniform(0.012, 0.032)) * D))
+            1, int(round(float(mask_rng.uniform(0.006, 0.016)) * D))
         )
 
     sigma = max(
@@ -356,7 +392,85 @@ def _make_mask(
     )
 
 
-def _blend(image: np.ndarray, mask: np.ndarray, strength: float) -> np.ndarray:
+def _smoothstep(x, lo: float, hi: float) -> np.ndarray:
+    """连续 smoothstep；0 ≤ lo < hi ≤ 255。"""
+    lo = _finite(lo, "smoothstep.lo")
+    hi = _finite(hi, "smoothstep.hi")
+    if not (0.0 <= lo < hi <= 255.0):
+        raise ValueError(
+            f"smoothstep 范围必须满足 0 ≤ lo < hi ≤ 255，实际为: {(lo, hi)}"
+        )
+    values = np.asarray(x, dtype=np.float32)
+    t = np.clip((values - lo) / (hi - lo), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def _validate_255_pair(value, name: str) -> tuple[float, float]:
+    if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != 2:
+        raise ValueError(f"{name} 必须是 [low, high]，实际为: {value!r}")
+    lo = _finite(value[0], name)
+    hi = _finite(value[1], name)
+    if not (0.0 <= lo < hi <= 255.0):
+        raise ValueError(
+            f"{name} 必须满足 0 ≤ low < high ≤ 255，实际为: {value!r}"
+        )
+    return lo, hi
+
+
+def _normalise_tone_guard(tone_guard) -> dict | None:
+    if tone_guard is None:
+        return None
+    if not isinstance(tone_guard, dict):
+        raise ValueError(f"tone_guard 必须是字典或 null，实际为: {tone_guard!r}")
+    dark_lo, dark_hi = _validate_255_pair(
+        tone_guard.get("dark_range"), "tone_guard.dark_range"
+    )
+    highlight_lo, highlight_hi = _validate_255_pair(
+        tone_guard.get("highlight_range"), "tone_guard.highlight_range"
+    )
+    dark_floor = _finite(
+        tone_guard.get("dark_floor"), "tone_guard.dark_floor"
+    )
+    if not 0.0 <= dark_floor <= 1.0:
+        raise ValueError(
+            "tone_guard.dark_floor 必须在 [0,1]，实际为: "
+            f"{dark_floor}"
+        )
+    return {
+        "dark_range": [float(dark_lo), float(dark_hi)],
+        "dark_floor": float(dark_floor),
+        "highlight_range": [float(highlight_lo), float(highlight_hi)],
+    }
+
+
+def _receiver_weight(image: np.ndarray, tone_guard) -> np.ndarray:
+    """按原图亮度生成连续接收权重；缺失护栏时全 1。"""
+    _validate_image(image)
+    guard = _normalise_tone_guard(tone_guard)
+    if guard is None:
+        return np.ones(image.shape[:2], dtype=np.float32)
+
+    rgb = image.astype(np.float32)
+    luminance = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    dark_lo, dark_hi = guard["dark_range"]
+    highlight_lo, highlight_hi = guard["highlight_range"]
+    dark_floor = guard["dark_floor"]
+
+    dark_weight = dark_floor + (1.0 - dark_floor) * _smoothstep(
+        luminance, dark_lo, dark_hi
+    )
+    highlight_weight = 1.0 - _smoothstep(
+        luminance, highlight_lo, highlight_hi
+    )
+    return (dark_weight * highlight_weight).astype(np.float32)
+
+
+def _blend(
+    image: np.ndarray,
+    mask: np.ndarray,
+    strength: float,
+    tone_guard=None,
+) -> np.ndarray:
     _validate_image(image)
     mask = np.asarray(mask, dtype=np.float32)
     if mask.shape != image.shape[:2]:
@@ -369,8 +483,10 @@ def _blend(image: np.ndarray, mask: np.ndarray, strength: float) -> np.ndarray:
     if not 0.0 < strength < 1.0:
         raise ValueError(f"shadow strength 必须在 (0,1)，实际为: {strength}")
 
+    receiver = _receiver_weight(image, tone_guard)
+    effective = mask * receiver
     out = image.astype(np.float32) * (
-        1.0 - strength * mask[..., None]
+        1.0 - strength * effective[..., None]
     )
     out = np.rint(out)
     np.clip(out, 0.0, 255.0, out=out)
@@ -389,7 +505,8 @@ def apply(
     if not 0.0 < strength < 1.0:
         raise ValueError(f"shadow strength 必须在 (0,1)，实际采样值: {strength}")
 
-    out = _blend(image, mask, strength)
+    tone_guard = _normalise_tone_guard(params.get("tone_guard"))
+    out = _blend(image, mask, strength, tone_guard)
     geometry = info["geometry"]
 
     applied = {
@@ -403,6 +520,7 @@ def apply(
         "shadow_sigma_px": float(geometry["sigma_px"]),
         "shadow_leaf_count": int(geometry["leaf_count"]),
         "shadow_branch_width_px": int(geometry["branch_width_px"]),
+        "tone_guard": tone_guard,
         "geometry": geometry,
         "input_size": [int(image.shape[1]), int(image.shape[0])],
         "output_size": [int(out.shape[1]), int(out.shape[0])],
@@ -417,9 +535,10 @@ def replay(image: np.ndarray, applied: dict) -> np.ndarray:
         raise ValueError(
             f"shadow.replay method 不匹配: {applied.get('method')!r}"
         )
-    if int(applied.get("algorithm_version", -1)) != ALGORITHM_VERSION:
+    version = int(applied.get("algorithm_version", -1))
+    if version not in (1, 2):
         raise ValueError(
-            "shadow.replay algorithm_version 不匹配: "
+            "shadow.replay algorithm_version 必须是 1 或 2，实际为: "
             f"{applied.get('algorithm_version')!r}"
         )
 
@@ -441,5 +560,12 @@ def replay(image: np.ndarray, applied: dict) -> np.ndarray:
     if not 0.0 < strength < 1.0:
         raise ValueError(f"shadow strength 必须在 (0,1)，实际为: {strength}")
 
+    if version == 1:
+        tone_guard = None
+    else:
+        if "tone_guard" not in applied:
+            raise ValueError("shadow.replay v2 缺少 tone_guard 字段")
+        tone_guard = _normalise_tone_guard(applied.get("tone_guard"))
+
     mask = _render_mask(image.shape[:2], geometry)
-    return _blend(image, mask, strength)
+    return _blend(image, mask, strength, tone_guard)

@@ -216,6 +216,11 @@ def _build_params(config: dict, module: str, level: str) -> dict:
             "max_attempts",
         ):
             params.setdefault(key, module_cfg.get(key))
+        params.setdefault(
+            "leaf_radius_ratio",
+            module_cfg.get("leaf_radius_ratio", [0.14, 0.24]),
+        )
+        params.setdefault("tone_guard", module_cfg.get("tone_guard"))
     return params
 
 
@@ -351,22 +356,27 @@ def _preview_tile(image: np.ndarray, label: str) -> Image.Image:
     return canvas
 
 
-def _tile_label(module: str, level: str, applied: dict) -> str:
+def _tile_label(
+    module: str, level: str, applied: dict, tag: str = ""
+) -> str:
     if module == "lighting":
         direction = str(applied.get("light_direction", "")).capitalize()
-        return f"Lighting {direction} {level}".strip()
-    if module == "shadow":
+        label = f"Lighting {direction} {level}".strip()
+    elif module == "shadow":
         strength = applied.get("shadow_strength")
         if strength is not None:
-            return f"Shadow {level} s={float(strength):.2f}"
-        return f"Shadow {level}"
-    return f"{module} {level}"
+            label = f"Shadow {level} s={float(strength):.2f}"
+        else:
+            label = f"Shadow {level}"
+    else:
+        label = f"{module} {level}"
+    return f"{label} {tag}".strip() if tag else label
 
 
 def _save_comparison(
     tiles: dict, modules: list[str], path: Path
 ) -> None:
-    """按 Original/Weak/Medium/Strong 生成一行或两行对比图。"""
+    """按 Original/Weak/Medium/Strong 生成一行、两行或三行对比图。"""
     if not modules:
         raise ValueError("对比图 modules 为空")
     required = ["original"]
@@ -831,6 +841,21 @@ def main(argv: list[str] | None = None) -> int:
     else:
         comparison_group = ""
 
+    triple_preview_mode = (
+        comparison_mode
+        and args.module == "light_shadow"
+        and len(modules) == 2
+        and str(
+            config.get("lighting", {}).get("direction", "")
+        ).lower()
+        == "random"
+    )
+    comparison_rows = (
+        ["bright", "dark", "shadow"]
+        if triple_preview_mode
+        else modules
+    )
+
     rows: list[dict] = []
     failures = 0
     total_outputs = 0
@@ -951,9 +976,61 @@ def main(argv: list[str] | None = None) -> int:
             )
             total_outputs += 1
             if comparison_mode:
-                tiles[(module_name, level)] = _preview_tile(
-                    out, _tile_label(module_name, level, applied)
-                )
+                if triple_preview_mode and module_name == "lighting":
+                    saved_row = str(
+                        applied.get("light_direction", "")
+                    ).lower()
+                    if saved_row not in ("bright", "dark"):
+                        print(
+                            "  [error] lighting 正式方向非 bright/dark: "
+                            f"{saved_row!r}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        tiles[(saved_row, level)] = _preview_tile(
+                            out,
+                            _tile_label(
+                                module_name, level, applied, "Saved"
+                            ),
+                        )
+                        preview_row = (
+                            "dark" if saved_row == "bright" else "bright"
+                        )
+                        preview_params = dict(params)
+                        preview_params["direction"] = preview_row
+                        preview_rng = np.random.default_rng(subseed)
+                        try:
+                            preview_out, preview_applied = lighting.apply(
+                                image, preview_params, preview_rng
+                            )
+                            actual_row = str(
+                                preview_applied.get(
+                                    "light_direction", ""
+                                )
+                            ).lower()
+                            tiles[(actual_row, level)] = _preview_tile(
+                                preview_out,
+                                _tile_label(
+                                    "lighting",
+                                    level,
+                                    preview_applied,
+                                    "Preview only",
+                                ),
+                            )
+                        except Exception as exc:
+                            print(
+                                f"  [error] lighting {level} "
+                                f"反向预览失败: {exc}",
+                                file=sys.stderr,
+                            )
+                elif triple_preview_mode and module_name == "shadow":
+                    tiles[("shadow", level)] = _preview_tile(
+                        out, _tile_label(module_name, level, applied)
+                    )
+                else:
+                    tiles[(module_name, level)] = _preview_tile(
+                        out, _tile_label(module_name, level, applied)
+                    )
             suffix = f"  [warning] {issues}" if issues else ""
             print(
                 f"  {module_name} {level}: {out_path.name} "
@@ -970,7 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             try:
                 _assert_safe_output(comp_path, input_files)
-                _save_comparison(tiles, modules, comp_path)
+                _save_comparison(tiles, comparison_rows, comp_path)
             except Exception as exc:
                 print(
                     f"  [error] 对比图失败 {comp_path}: {exc}",

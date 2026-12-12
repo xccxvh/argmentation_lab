@@ -92,20 +92,25 @@ lighting:
   brighten_probability: 0.50
   max_exposure_increase: 0.03
   levels:
-    weak:   {gain_ratio: [1.06, 1.10], gamma_delta: [0.025, 0.045], contrast: 0.010}
-    medium: {gain_ratio: [1.15, 1.22], gamma_delta: [0.065, 0.095], contrast: 0.020}
-    strong: {gain_ratio: [1.28, 1.38], gamma_delta: [0.115, 0.155], contrast: 0.030}
+    weak:   {gain_ratio: [1.18, 1.22], gamma_delta: [0.05, 0.07], contrast: 0.010}
+    medium: {gain_ratio: [1.43, 1.53], gamma_delta: [0.11, 0.14], contrast: 0.020}
+    strong: {gain_ratio: [1.62, 1.76], gamma_delta: [0.145, 0.175], contrast: 0.030}
 
 # ---------------- 局部叶影 ----------------
 shadow:
   enabled: true
   mask_long_side: 640
-  coverage_range: [0.10, 0.35]
-  sigma_ratio: [0.009, 0.022]
-  leaf_count: [5, 9]
+  coverage_range: [0.04, 0.14]
+  sigma_ratio: [0.004, 0.009]
+  leaf_count: [4, 7]
+  leaf_radius_ratio: [0.07, 0.13]
+  tone_guard:
+    dark_range: [20, 85]
+    dark_floor: 0.35
+    highlight_range: [200, 248]
   branch_probability: 0.65
   max_attempts: 12
   levels:
-    weak:   {strength: [0.12, 0.18]}
-    medium: {strength: [0.24, 0.32]}
-    strong: {strength: [0.38, 0.48]}
+    weak:   {strength: [0.10, 0.15]}
+    medium: {strength: [0.19, 0.25]}
+    strong: {strength: [0.29, 0.36]}

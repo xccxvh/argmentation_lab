@@ -657,8 +657,11 @@ class ShadowTests(unittest.TestCase):
 
             coverage = float(np.mean(mask >= 0.5))
             support = float(np.mean(mask > 0.0))
-            self.assertGreaterEqual(coverage, 0.10)
-            self.assertLessEqual(coverage, 0.35)
+            coverage_low, coverage_high = self.config["shadow"][
+                "coverage_range"
+            ]
+            self.assertGreaterEqual(coverage, coverage_low)
+            self.assertLessEqual(coverage, coverage_high)
             self.assertLessEqual(support, 0.65)
 
             out, applied = shadow.apply(
@@ -709,6 +712,60 @@ class ShadowTests(unittest.TestCase):
         self.assertNotEqual(
             applied1["geometry"], applied3["geometry"]
         )
+
+    def test_shadow_tone_guard_and_replay_versions(self) -> None:
+        tone_guard = self.config["shadow"]["tone_guard"]
+        blocks = np.zeros((96, 96, 3), dtype=np.uint8)
+        blocks[0:32, :, :] = 40
+        blocks[32:64, :, :] = 128
+        blocks[64:96, :, :] = 255
+        mask = np.ones((96, 96), dtype=np.float32)
+        out = shadow._blend(blocks, mask, 0.35, tone_guard)
+        means = [float(out[i : i + 32].mean()) for i in (0, 32, 64)]
+        for got, expected in zip(means, (33.0, 83.0, 255.0)):
+            self.assertAlmostEqual(got, expected, delta=1.0)
+
+        params = runner._build_params(self.config, "shadow", "medium")
+        params["shadow_mask_seed"] = 777
+        image = np.full((96, 128, 3), 128, dtype=np.uint8)
+        image[32:64, 32:64, :] = [40, 160, 60]
+        applied_out, applied = shadow.apply(
+            image, params, np.random.default_rng(11)
+        )
+        mask2, _ = shadow._make_mask(image.shape[:2], params)
+        strength = applied["shadow_strength"]
+
+        v2 = json.loads(json.dumps(applied))
+        replay2 = shadow.replay(image, v2)
+        self.assertTrue(np.array_equal(replay2, applied_out))
+        self.assertTrue(
+            np.array_equal(
+                replay2,
+                shadow._blend(image, mask2, strength, tone_guard),
+            )
+        )
+        self.assertTrue(
+            np.array_equal(replay2[mask2 == 0], image[mask2 == 0])
+        )
+
+        v1 = dict(v2)
+        v1["algorithm_version"] = 1
+        v1.pop("tone_guard", None)
+        replay1 = shadow.replay(image, v1)
+        self.assertTrue(
+            np.array_equal(
+                replay1,
+                shadow._blend(image, mask2, strength, None),
+            )
+        )
+        self.assertTrue(
+            np.array_equal(replay1[mask2 == 0], image[mask2 == 0])
+        )
+
+        missing_guard = dict(v2)
+        missing_guard.pop("tone_guard")
+        with self.assertRaises(ValueError):
+            shadow.replay(image, missing_guard)
 
 
 class NewModuleValidationTests(unittest.TestCase):
@@ -841,7 +898,7 @@ class NewModuleRunnerTests(unittest.TestCase):
             )
             self.assertEqual(len(comparisons), 1)
             with Image.open(comparisons[0]) as im:
-                self.assertEqual(im.size, (2048, 832))
+                self.assertEqual(im.size, (2048, 1248))
 
             with (out / "augmentation_records.csv").open(
                 "r", newline="", encoding="utf-8-sig"

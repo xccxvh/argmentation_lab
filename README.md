@@ -349,6 +349,10 @@ BMP 原始文件不在仓库中；`originals/` 保留解码后的 PNG 参考。
 
 ## 11. 第三阶段：全局光照与局部叶影
 
+> **版本说明**：11.2～11.6 保留第一版（commit `dbdcaf4`）的参数和实测记录，
+> 作为历史对照；本轮修订参数、合成方式和正式实测结果见 **11.7**。当前
+> `config/augmentation.yaml` 与 11.7 一致。
+
 ### 11.1 命令与输出
 
 ```bash
@@ -498,6 +502,95 @@ YAML；会校验 `method`、`algorithm_version` 和输入尺寸。CSV 合并键�
 - 不实现深度、检测、分割、生成式补背景或新增强模块。
 
 ---
+
+### 11.7 修订版：保留透光缝隙与暗部果粒
+
+本轮针对第一版 frame3635 camera1 的失败样图做了以下修改：
+
+- 光照只改配置，保留 `_tone_scale` 曲线；三档增益/γ 更强；
+- 叶影缩小半径和覆盖率、增加叶尖不规则度、约 1/3 从画面边缘伸入；
+- 阴影合成前按原图亮度计算连续接收权重，保护纯白缝隙和暗部果粒；
+- `light_shadow --level all` 在随机方向下生成 Bright / Dark / Shadow 三行对比，
+  正式方向标 `Saved`，反方向只作 `Preview only` 预览，不写 PNG/CSV。
+
+修订 YAML：
+
+```yaml
+lighting:
+  levels:
+    weak:   {gain_ratio: [1.18,1.22], gamma_delta: [0.05,0.07], contrast: 0.010}
+    medium: {gain_ratio: [1.43,1.53], gamma_delta: [0.11,0.14], contrast: 0.020}
+    strong: {gain_ratio: [1.62,1.76], gamma_delta: [0.145,0.175], contrast: 0.030}
+
+shadow:
+  coverage_range: [0.04, 0.14]
+  sigma_ratio: [0.004, 0.009]
+  leaf_count: [4, 7]
+  leaf_radius_ratio: [0.07, 0.13]
+  tone_guard:
+    dark_range: [20, 85]
+    dark_floor: 0.35
+    highlight_range: [200, 248]
+  levels:
+    weak:   {strength: [0.10,0.15]}
+    medium: {strength: [0.19,0.25]}
+    strong: {strength: [0.29,0.36]}
+```
+
+阴影算法版本升至 2；`_blend` 使用 `M_eff = M · W`，其中
+`W = [dark_floor + (1-dark_floor)·smoothstep(Y,20,85)] ·
+[1-smoothstep(Y,200,248)]`。Y≥248 的像素 W=0，输出保持原值；Y≤20 的
+暗部保留 0.35 权重。旧 v1 JSON 仍按旧公式重放，v2 缺少 `tone_guard`
+字段会报错；`tone_guard` 只写入 `params_json`，CSV 仍为 62 列。
+
+中性灰 128 数值核对（区间中点、mix=1）：
+
+| 方向 | Weak | Medium | Strong |
+|---|---:|---:|---:|
+| 变亮 | 145.0 | 163.9 | 174.8 |
+| 变暗 | 111.2 | 93.0 | 82.5 |
+
+正式实测（4 张 PNG，seed=99，`results/phase3_light_shadow/`）：
+
+- 4 原图、12 光照、12 阴影、4 张 **2048×1248** 三行拼图；
+- CSV 24 行、62 列，全部 `quality_status=ok`；
+- metadata：modules `[lighting, shadow]`，level `all`，image_count 4，
+  outputs_written 24，failures 0；
+- 所有光照 `light_mix=1.0`，未触发保护回退；新增过曝最大约 0.0004，
+  欠曝无新增；
+- 阴影 coverage 0.042～0.115，support 0.090～0.195，强度 0.116～0.343；
+  同图三档 geometry 完全相同。`shadow_coverage` / `shadow_support` 仍表示
+  几何掩膜，不代表最终变暗比例（tone_guard 会进一步降低有效衰减）。
+- 本轮只更新正式目录 `results/phase3_light_shadow/`；旧的
+  `phase3_smoke_*`、`phase3_repeat` 按工单未自动删除，也未再生成新测试目录。
+
+| 图片 | 正式光照方向 | 光照均值 Weak/Medium/Strong | 阴影 coverage/support |
+|---|---|---|---|
+| 30c0 frame3612 | dark | 151.7 / 142.8 / 136.2 | 0.042 / 0.090 |
+| 30c1 frame3612 | bright | 173.5 / 182.8 / 187.5 | 0.098 / 0.141 |
+| 31c0 frame3635 | dark | 132.6 / 123.5 / 117.5 | 0.092 / 0.147 |
+| 31c1 frame3635 | bright | 160.1 / 169.5 / 177.6 | 0.115 / 0.195 |
+
+frame3635 camera1 同帧复核：
+
+- 上部白色透光窗（约 20×20，坐标按 2048×1365 换算）：
+  - 原图 / 光照 Weak / 光照 Strong / 阴影 Strong 的 RGB 中位数均为
+    **(255,255,255)**；
+  - 第一版阴影 Strong 为 (141,141,141)，本轮已消除灰蒙层；
+- 左侧果粒窗口：原图 (54,79,49)，阴影 Strong 仍为 (54,79,49)，
+  未再压暗；光照 Weak/Strong 分别为 (65,96,59)/(88,129,80)；
+- 原始 `Y≥248` 的 982,399 个像素在阴影 Strong 中与原始 RGB 完全相同；
+- 12 张阴影 PNG 全部满足 `Y≥248` 像素与原始逐像素一致。
+
+人工观察：
+
+- 三行拼图能区分 Bright/Dark 正式与预览，正式方向标 Saved；
+- 白色透光缝隙不再发灰；果粒、果梗和叶脉在光照后仍可辨认；
+- 阴影变小、变软，有透光间隙，不再跨背景/藤蔓形成整片灰暗；
+- 未发现明显硬矩形、全图蒙灰或明显亮圈；
+- 阴影整体偏小偏软：30c0 的 coverage 仅 0.042，Strong 观感较弱；
+  512 预览中叶簇轮廓仍不够清晰。这是本轮“先消除灰蒙层”的取舍，
+  仍需人工最终确认。
 
 ## 12. 未实现 / 限制
 
