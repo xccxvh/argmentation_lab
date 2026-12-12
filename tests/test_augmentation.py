@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import sys
@@ -16,12 +17,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src import distance, motion_blur, runner  # noqa: E402
+from src import distance, lighting, motion_blur, runner, shadow  # noqa: E402
 from src.image_loader import load_image  # noqa: E402
 
 CONFIG_PATH = ROOT / "config" / "augmentation.yaml"
@@ -539,6 +541,506 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(rows[0]["module"], "motion_blur")
             self.assertEqual(rows[0]["level"], "extreme")
             self.assertEqual(float(rows[0]["kernel_length_ref"]), 15.0)
+
+
+class LightingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_config()
+        self.image = np.full((96, 128, 3), 128, dtype=np.uint8)
+        self.image[32:64, 32:64, :] = [40, 160, 60]
+        self.before = self.image.copy()
+
+    def test_lighting_direction_and_levels(self) -> None:
+        for direction in ("bright", "dark"):
+            means = []
+            for level in runner.BASE_LEVELS:
+                params = runner._build_params(
+                    self.config, "lighting", level
+                )
+                params["direction"] = direction
+                params["light_direction_seed"] = 12345
+                out, applied = lighting.apply(
+                    self.image, params, np.random.default_rng(123)
+                )
+                self.assertEqual(out.shape, self.image.shape)
+                self.assertEqual(out.dtype, np.uint8)
+                self.assertEqual(applied["light_direction"], direction)
+
+                gray_mean = float(out[:32, :, :].mean())
+                means.append(gray_mean)
+                block = out[32:64, 32:64, :].astype(np.float32).mean(
+                    axis=(0, 1)
+                )
+                source = self.image[32:64, 32:64, :].astype(
+                    np.float32
+                ).mean(axis=(0, 1))
+                self.assertGreater(block[1], block[0])
+                self.assertGreater(block[1], block[2])
+                self.assertAlmostEqual(
+                    block[0] / block[1], source[0] / source[1], delta=0.03
+                )
+                self.assertAlmostEqual(
+                    block[2] / block[1], source[2] / source[1], delta=0.03
+                )
+
+            source_mean = float(self.image[:32, :, :].mean())
+            if direction == "bright":
+                self.assertGreater(means[0], source_mean)
+                self.assertLess(means[0], means[1])
+                self.assertLess(means[1], means[2])
+            else:
+                self.assertLess(means[0], source_mean)
+                self.assertGreater(means[0], means[1])
+                self.assertGreater(means[1], means[2])
+        self.assertTrue(np.array_equal(self.image, self.before))
+
+    def test_lighting_guard_and_replay(self) -> None:
+        image = np.zeros((128, 128, 3), dtype=np.uint8)
+        image[-8:, :, :] = 255
+        ramp = np.linspace(0, 255, 112, dtype=np.uint8)
+        image[8:120, :, :] = ramp[:, None, None]
+        image[32:64, 32:64, :] = 250
+        before = image.copy()
+
+        params = runner._build_params(self.config, "lighting", "strong")
+        params["direction"] = "bright"
+        params["light_direction_seed"] = 1
+        params["max_exposure_increase"] = 0.0
+        out, applied = lighting.apply(
+            image, params, np.random.default_rng(5)
+        )
+
+        self.assertEqual(out.shape, image.shape)
+        self.assertEqual(out.dtype, np.uint8)
+        self.assertTrue(np.array_equal(image, before))
+        self.assertTrue(np.isfinite(out.astype(np.float32)).all())
+        self.assertLess(applied["light_mix"], 1.0)
+        self.assertLessEqual(
+            applied["light_over_out"] - applied["light_over_in"],
+            1e-12,
+        )
+        self.assertLessEqual(
+            applied["light_under_out"] - applied["light_under_in"],
+            1e-12,
+        )
+        self.assertTrue(np.array_equal(out[0, :, :], image[0, :, :]))
+        self.assertTrue(np.array_equal(out[-1, :, :], image[-1, :, :]))
+
+        payload = json.loads(json.dumps(applied))
+        replay = lighting.replay(image, payload)
+        self.assertTrue(np.array_equal(out, replay))
+        if applied["lighting_guard_identity"]:
+            self.assertTrue(np.array_equal(out, image))
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_config()
+        self.image = np.full((96, 128, 3), 128, dtype=np.uint8)
+        self.before = self.image.copy()
+
+    def test_shadow_locality_and_levels(self) -> None:
+        geometries = []
+        strengths = []
+        means = []
+        for level in runner.BASE_LEVELS:
+            params = runner._build_params(self.config, "shadow", level)
+            params["shadow_mask_seed"] = 777
+            mask, info = shadow._make_mask(
+                self.image.shape[:2], params
+            )
+            self.assertEqual(mask.shape, self.image.shape[:2])
+            self.assertEqual(mask.dtype, np.float32)
+            self.assertGreaterEqual(float(mask.min()), 0.0)
+            self.assertLessEqual(float(mask.max()), 1.0)
+            self.assertTrue(np.any((mask > 0.0) & (mask < 1.0)))
+
+            coverage = float(np.mean(mask >= 0.5))
+            support = float(np.mean(mask > 0.0))
+            self.assertGreaterEqual(coverage, 0.10)
+            self.assertLessEqual(coverage, 0.35)
+            self.assertLessEqual(support, 0.65)
+
+            out, applied = shadow.apply(
+                self.image, params, np.random.default_rng(7)
+            )
+            self.assertEqual(out.shape, self.image.shape)
+            self.assertEqual(out.dtype, np.uint8)
+            self.assertTrue(np.array_equal(self.image, self.before))
+            self.assertTrue(np.array_equal(out[mask == 0], self.image[mask == 0]))
+            core = mask >= 0.9
+            if np.any(core):
+                self.assertLess(
+                    float(out[core].mean()),
+                    float(self.image[core].mean()),
+                )
+            geometries.append(applied["geometry"])
+            strengths.append(applied["shadow_strength"])
+            means.append(float(out.mean()))
+
+        self.assertEqual(geometries[0], geometries[1])
+        self.assertEqual(geometries[1], geometries[2])
+        self.assertLess(strengths[0], strengths[1])
+        self.assertLess(strengths[1], strengths[2])
+        self.assertGreater(means[0], means[1])
+        self.assertGreater(means[1], means[2])
+
+    def test_shadow_replay_and_seed(self) -> None:
+        params = runner._build_params(self.config, "shadow", "medium")
+        params["shadow_mask_seed"] = 777
+        out1, applied1 = shadow.apply(
+            self.image, params, np.random.default_rng(123)
+        )
+        out2, applied2 = shadow.apply(
+            self.image, params, np.random.default_rng(123)
+        )
+        self.assertTrue(np.array_equal(out1, out2))
+        self.assertEqual(applied1, applied2)
+
+        payload = json.loads(json.dumps(applied1))
+        replay = shadow.replay(self.image, payload)
+        self.assertTrue(np.array_equal(out1, replay))
+
+        params2 = dict(params)
+        params2["shadow_mask_seed"] = 778
+        _, applied3 = shadow.apply(
+            self.image, params2, np.random.default_rng(123)
+        )
+        self.assertNotEqual(
+            applied1["geometry"], applied3["geometry"]
+        )
+
+
+class NewModuleValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = load_config()
+        self.image = np.full((96, 128, 3), 128, dtype=np.uint8)
+
+    def test_new_module_validation(self) -> None:
+        lighting_params = runner._build_params(
+            self.config, "lighting", "weak"
+        )
+        lighting_params["light_direction_seed"] = 1
+
+        with self.assertRaises((TypeError, ValueError)):
+            lighting.apply(
+                np.zeros((10, 10), dtype=np.uint8),
+                lighting_params,
+                np.random.default_rng(1),
+            )
+        with self.assertRaises((TypeError, ValueError)):
+            lighting.apply(
+                np.zeros((10, 10, 3), dtype=np.float32),
+                lighting_params,
+                np.random.default_rng(1),
+            )
+
+        bad = runner._build_params(self.config, "lighting", "weak")
+        bad["light_direction_seed"] = 1
+        bad["gain_ratio"] = [1.2, 1.1]
+        with self.assertRaises(ValueError):
+            lighting.apply(self.image, bad, np.random.default_rng(1))
+
+        bad = runner._build_params(self.config, "lighting", "weak")
+        bad["light_direction_seed"] = 1
+        bad["direction"] = "sideways"
+        with self.assertRaises(ValueError):
+            lighting.apply(self.image, bad, np.random.default_rng(1))
+
+        bad_shadow = runner._build_params(self.config, "shadow", "weak")
+        bad_shadow["shadow_mask_seed"] = 777
+        bad_shadow["strength"] = [1.2, 1.5]
+        with self.assertRaises(ValueError):
+            shadow.apply(self.image, bad_shadow, np.random.default_rng(1))
+
+        bad_shadow = runner._build_params(self.config, "shadow", "weak")
+        bad_shadow["shadow_mask_seed"] = 777
+        bad_shadow["coverage_range"] = [0.4, 0.2]
+        with self.assertRaises(ValueError):
+            shadow.apply(self.image, bad_shadow, np.random.default_rng(1))
+
+        bad_shadow = runner._build_params(self.config, "shadow", "weak")
+        bad_shadow["shadow_mask_seed"] = 777
+        bad_shadow["coverage_range"] = [0.0, 0.5]
+        with self.assertRaises(ValueError):
+            shadow.apply(self.image, bad_shadow, np.random.default_rng(1))
+
+        config = copy.deepcopy(self.config)
+        config["lighting"]["enabled"] = False
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(config, "lighting", "weak")
+
+        config = copy.deepcopy(self.config)
+        config.pop("lighting")
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(config, "lighting", "weak")
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(config, "light_shadow", "all")
+
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(self.config, "lighting", "extreme")
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(self.config, "light_shadow", "extreme")
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(self.config, "all", "all")
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(self.config, "distance", "all")
+
+        self.assertEqual(
+            runner._resolve_jobs(self.config, "all", "extreme"),
+            [("motion_blur", "extreme")],
+        )
+
+        config = copy.deepcopy(self.config)
+        config["lighting"]["enabled"] = False
+        self.assertEqual(
+            runner._resolve_jobs(config, "light_shadow", "all"),
+            [
+                ("shadow", "weak"),
+                ("shadow", "medium"),
+                ("shadow", "strong"),
+            ],
+        )
+        config["shadow"]["enabled"] = False
+        with self.assertRaises(ValueError):
+            runner._resolve_jobs(config, "light_shadow", "all")
+
+
+class NewModuleRunnerTests(unittest.TestCase):
+    def _make_input(self, tmp_path: Path) -> tuple[Path, np.ndarray]:
+        image = np.full((96, 128, 3), 128, dtype=np.uint8)
+        image[32:64, 32:64, :] = [40, 160, 60]
+        input_dir = tmp_path / "input"
+        input_dir.mkdir()
+        runner._save_png(image, input_dir / "testimg.png")
+        return input_dir, image
+
+    def test_light_shadow_runner_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            input_dir, _ = self._make_input(tmp_path)
+            out = tmp_path / "out"
+            args = [
+                "--input", str(input_dir),
+                "--output", str(out),
+                "--module", "light_shadow",
+                "--level", "all",
+                "--limit", "1",
+                "--seed", "99",
+                "--config", str(CONFIG_PATH),
+            ]
+            self.assertEqual(runner.main(args), 0)
+
+            self.assertEqual(
+                len(list((out / "originals").glob("*.png"))), 1
+            )
+            self.assertEqual(len(list((out / "lighting").glob("*.png"))), 3)
+            self.assertEqual(len(list((out / "shadow").glob("*.png"))), 3)
+            comparisons = list(
+                (out / "comparison" / "light_shadow").glob("*.jpg")
+            )
+            self.assertEqual(len(comparisons), 1)
+            with Image.open(comparisons[0]) as im:
+                self.assertEqual(im.size, (2048, 832))
+
+            with (out / "augmentation_records.csv").open(
+                "r", newline="", encoding="utf-8-sig"
+            ) as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 6)
+            meta = json.loads(
+                (out / "run_metadata.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(meta["modules"], ["lighting", "shadow"])
+            self.assertEqual(meta["level"], "all")
+            self.assertEqual(meta["image_count"], 1)
+            self.assertEqual(meta["outputs_written"], 6)
+            self.assertEqual(meta["failures"], 0)
+
+            original = load_image(input_dir / "testimg.png")
+            by_key = {}
+            for row in rows:
+                applied = json.loads(row["params_json"])
+                replay = runner.MODULES[row["module"]].replay(
+                    original, applied
+                )
+                got = load_image(Path(row["output_path"]))
+                self.assertTrue(
+                    np.array_equal(replay, got),
+                    f"{row['module']} {row['level']} replay mismatch",
+                )
+                by_key[(row["module"], row["level"])] = got
+
+            for module in ("lighting", "shadow"):
+                single_out = tmp_path / f"single_{module}"
+                single_args = [
+                    "--input", str(input_dir),
+                    "--output", str(single_out),
+                    "--module", module,
+                    "--level", "medium",
+                    "--limit", "1",
+                    "--seed", "99",
+                    "--config", str(CONFIG_PATH),
+                ]
+                self.assertEqual(runner.main(single_args), 0)
+                single = load_image(
+                    single_out
+                    / module
+                    / f"testimg__{module}__medium.png"
+                )
+                self.assertTrue(
+                    np.array_equal(single, by_key[(module, "medium")]),
+                    f"{module} medium differs from batch",
+                )
+
+    def test_light_shadow_merge_and_legacy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            input_dir, _ = self._make_input(tmp_path)
+
+            old_config = copy.deepcopy(load_config())
+            old_config.pop("lighting")
+            old_config.pop("shadow")
+            old_config_path = tmp_path / "old.yaml"
+            old_config_path.write_text(
+                yaml.safe_dump(old_config, sort_keys=False),
+                encoding="utf-8",
+            )
+            old_out = tmp_path / "legacy"
+            old_args = [
+                "--input", str(input_dir),
+                "--output", str(old_out),
+                "--module", "all",
+                "--level", "medium",
+                "--limit", "1",
+                "--seed", "99",
+                "--config", str(old_config_path),
+            ]
+            self.assertEqual(runner.main(old_args), 0)
+            with (old_out / "augmentation_records.csv").open(
+                "r", newline="", encoding="utf-8-sig"
+            ) as handle:
+                old_rows = list(csv.DictReader(handle))
+            self.assertEqual(len(old_rows), 2)
+            self.assertEqual(
+                {row["module"] for row in old_rows},
+                {"distance", "motion_blur"},
+            )
+
+            merge_path = tmp_path / "merge.csv"
+            old_fields = runner.FIELDNAMES[:49]
+            old_row = {key: "" for key in old_fields}
+            old_row.update(
+                {
+                    "original_relpath": "old.png",
+                    "module": "distance",
+                    "level": "weak",
+                    "original_path": "old",
+                    "method": "legacy",
+                    "params_json": "{}",
+                }
+            )
+            with merge_path.open(
+                "w", newline="", encoding="utf-8-sig"
+            ) as handle:
+                writer = csv.DictWriter(handle, fieldnames=old_fields)
+                writer.writeheader()
+                writer.writerow(old_row)
+
+            new_row = {key: "" for key in runner.FIELDNAMES}
+            new_row.update(
+                {
+                    "original_relpath": "new.png",
+                    "module": "lighting",
+                    "level": "weak",
+                    "light_direction": "bright",
+                    "light_direction_seed": "123",
+                    "light_gain": "1.1",
+                    "light_gamma": "0.9",
+                    "light_contrast": "0.01",
+                    "light_mix": "1.0",
+                    "params_json": "{}",
+                }
+            )
+            runner._merge_records(merge_path, [new_row])
+            runner._merge_records(merge_path, [new_row])
+
+            with merge_path.open(
+                "r", newline="", encoding="utf-8-sig"
+            ) as handle:
+                reader = csv.DictReader(handle)
+                merged = list(reader)
+                fields = reader.fieldnames
+            self.assertEqual(len(fields), 62)
+            self.assertEqual(len(merged), 2)
+            old = next(row for row in merged if row["module"] == "distance")
+            new = next(row for row in merged if row["module"] == "lighting")
+            self.assertEqual(old["original_path"], "old")
+            self.assertEqual(old["light_direction"], "")
+            self.assertEqual(new["light_direction"], "bright")
+
+    def test_light_shadow_source_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            input_dir, _ = self._make_input(tmp_path)
+            input_path = input_dir / "testimg.png"
+            before = input_path.read_bytes()
+
+            # 单模块 --level all 生成单行对比图
+            single_out = tmp_path / "single_light"
+            single_args = [
+                "--input", str(input_dir),
+                "--output", str(single_out),
+                "--module", "lighting",
+                "--level", "all",
+                "--limit", "1",
+                "--seed", "99",
+                "--config", str(CONFIG_PATH),
+            ]
+            self.assertEqual(runner.main(single_args), 0)
+            comparisons = list(
+                (single_out / "comparison" / "lighting").glob("*.jpg")
+            )
+            self.assertEqual(len(comparisons), 1)
+            with Image.open(comparisons[0]) as im:
+                self.assertEqual(im.size, (2048, 416))
+
+            # 输出目录位于输入目录内时，不应被二次读取
+            inside_out = input_dir / "out"
+            inside_args = [
+                "--input", str(input_dir),
+                "--output", str(inside_out),
+                "--module", "light_shadow",
+                "--level", "all",
+                "--limit", "1",
+                "--seed", "99",
+                "--config", str(CONFIG_PATH),
+            ]
+            self.assertEqual(runner.main(inside_args), 0)
+            self.assertEqual(input_path.read_bytes(), before)
+            with (inside_out / "augmentation_records.csv").open(
+                "r", newline="", encoding="utf-8-sig"
+            ) as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(len(rows), 6)
+
+            # 输出根等于输入目录：拒绝
+            bad_args = [
+                "--input", str(input_dir),
+                "--output", str(input_dir),
+                "--module", "lighting",
+                "--level", "weak",
+                "--limit", "1",
+                "--seed", "99",
+                "--config", str(CONFIG_PATH),
+            ]
+            self.assertNotEqual(runner.main(bad_args), 0)
+            self.assertEqual(input_path.read_bytes(), before)
+
+            with self.assertRaises(RuntimeError):
+                runner._assert_safe_output(
+                    input_path, {input_path.resolve()}
+                )
 
 
 if __name__ == "__main__":

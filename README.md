@@ -1,15 +1,17 @@
-# 葡萄绿果期图像泛化（第二阶段：运动模糊 + 非线性尺度）
+# 葡萄绿果期图像泛化（第三阶段：全局光照 + 局部叶影）
 
-本分支在上一轮两个模块的基础上做定向增强：
+本分支保留前两轮的运动模糊与尺度泛化，并新增：
 
-1. **motion_blur**：用 640 参考分辨率固定模糊长度，四等级（weak/medium/strong/extreme）；
-2. **distance**：保留原有 `scale_pad`（reflect / blurred_reflect）基准，新增基于
-   `cv2.remap` 的 `nonlinear_scale` 非线性空间变换。
+1. **motion_blur**：640 参考分辨率固定模糊长度，四等级；
+2. **distance**：`scale_pad` 基准 + `nonlinear_scale` 非线性尺度；
+3. **lighting**：全局同向变亮/变暗，三档强度，过曝/欠曝增量保护；
+4. **shadow**：局部叶簇/细枝软阴影，三档强度，三档共用同一张掩膜。
 
 本阶段只处理 RGB 图像，不使用深度图、YOLO 标注、分割、模型训练或复杂评价流程；
 不引入新的第三方依赖。
 
-> 说明：distance 模块是**图像平面的尺度泛化**，不是真实 3D 距离/透视/相机位姿模拟。
+> 说明：distance 模块是**图像平面的尺度泛化**，不是真实 3D 距离/透视/相机位姿模拟；
+> lighting 只做二维 RGB 光度模拟，不估计真实曝光、太阳角度或照度。
 
 ---
 
@@ -18,21 +20,24 @@
 ```text
 augmentation_lab/
 ├── config/
-│   └── augmentation.yaml          # 两个模块的全部参数
+│   └── augmentation.yaml          # 四个模块的全部参数
 ├── src/
 │   ├── __init__.py
 │   ├── distance.py                # scale_pad 基准 + nonlinear_scale
 │   ├── motion_blur.py             # 640 参考分辨率线性运动模糊
+│   ├── lighting.py                # 全局光照强度
+│   ├── shadow.py                  # 局部叶影/细枝阴影
 │   ├── image_loader.py            # PNG/JPEG/WEBP/BMP/DNG
-│   └── runner.py                  # 运行、等级过滤、CSV、质量检查
+│   └── runner.py                  # 运行、等级过滤、CSV、质量检查、对比图
 ├── tests/
-│   └── test_augmentation.py       # 22 项测试
+│   └── test_augmentation.py       # 30 项测试
 ├── results/
 │   ├── phase1_two_modules/        # 第一轮历史结果（reflect）
 │   ├── phase1_optimized_bmp/      # 第二轮前置：blurred_reflect 结果
-│   └── phase2_round2/             # 本轮 32 运动模糊 + 24 非线性尺度
+│   ├── phase2_round2/             # 第二阶段结果（运动模糊 + 非线性尺度）
+│   └── phase3_light_shadow/       # 第三阶段验收结果（本地，未提交）
 ├── CHANGES.md                     # 第一轮算法差异
-├── CHANGES_ROUND2.md              # 本轮算法差异
+├── CHANGES_ROUND2.md              # 第二轮算法差异
 ├── run_lab.py
 ├── requirements.txt
 └── README.md
@@ -70,12 +75,26 @@ python run_lab.py --input 图片目录 --output 输出目录 --module motion_blu
 python run_lab.py --input 图片目录 --output 输出目录 --module distance --level weak
 python run_lab.py --input 图片目录 --output 输出目录 --module distance --level medium
 python run_lab.py --input 图片目录 --output 输出目录 --module distance --level strong
+
+# 全局光照 / 局部叶影，单档
+python run_lab.py --input 图片目录 --output 输出目录 --module lighting --level weak
+python run_lab.py --input 图片目录 --output 输出目录 --module shadow --level weak
+
+# 新模块三档 + 单行四列对比图
+python run_lab.py --input 图片目录 --output 输出目录 --module lighting --level all
+python run_lab.py --input 图片目录 --output 输出目录 --module shadow --level all
+
+# 光照+阴影三档 + 两行四列对比图
+python run_lab.py --input 图片目录 --output 输出目录 --module light_shadow --level all
 ```
 
-- `extreme` 只适用于 `motion_blur`。`--module all --level extreme` 会自动跳过
-  distance，并输出提示。
-- `--limit` 默认 10；建议本阶段用 `--limit 8`。
-- `--seed` 可覆盖 YAML 的全局种子；本轮默认 `20261210`。
+- `extreme` 只适用于 `motion_blur`；新模块/`light_shadow` 不支持。
+- `--level all` 只适用于 `lighting` / `shadow` / `light_shadow`；旧模块或
+  `--module all --level all` 会明确报错。
+- `--module all` 仍只表示 distance+motion_blur；`light_shadow` 才是
+  lighting+shadow。
+- `--limit` 默认 10；第三阶段验收用 4 张 PNG。
+- `--seed` 可覆盖 YAML 的全局种子；第三阶段验收使用 `99`。
 
 ---
 
@@ -273,7 +292,10 @@ distance:
 - 边缘纯黑像素比例；
 - distance 填充面积超过 20% 时追加 warning（nonlinear_scale 无填充，
   `padding_area_ratio=0`）；
-- motion_blur 记录 Laplacian variance ratio，不自动判定通过/失败。
+- motion_blur 记录 Laplacian variance ratio，不自动判定通过/失败；
+- lighting 过曝/欠曝保护退回原图时，`quality_issues` 追加
+  `lighting_guard_identity`，不删除图像；
+- shadow 只做局部乘法衰减，不改变坐标；质量统计沿用原 runner。
 
 ---
 
@@ -283,7 +305,7 @@ distance:
 python -m unittest discover -s tests -v
 ```
 
-当前 **22 项测试全部通过**，覆盖：
+当前 **30 项测试全部通过**，覆盖：
 
 - 运动模糊：3/6/10/15 参考长度、源图分辨率换算、同图四等级方向一致、
   不同图片方向不同、核归一化/居中、3072×2048 与 4000×3000 等效长度一致、
@@ -291,11 +313,15 @@ python -m unittest discover -s tests -v
 - nonlinear_scale：三档中心缩放、映射严格单调、边界固定、无越界/填充、
   中心与过渡参数可配置、固定 seed 复现、原图不被修改；
 - scale_pad 基准：填充面积、blurred_reflect、reflect/replicate、warning；
-- runner：新 CSV 字段、extreme 只跑 motion_blur、端到端复现。
+- lighting：亮/暗方向、三档幅度递增、绿色通道比例、过欠曝保护、JSON 回放；
+- shadow：软掩膜局部性、三档同几何/递增强度、M=0 不变、JSON 回放、
+  不同 mask seed 几何不同；
+- runner：新 CSV 字段、extreme 只跑 motion_blur、light_shadow 6 行/双行拼图、
+  旧 YAML 兼容、49→62 列合并、输出目录/输入文件保护。
 
 ---
 
-## 10. 本轮结果
+## 10. 第二阶段结果（历史）
 
 `results/phase2_round2/`：
 
@@ -321,7 +347,159 @@ BMP 原始文件不在仓库中；`originals/` 保留解码后的 PNG 参考。
 
 ---
 
-## 11. 未实现 / 限制
+## 11. 第三阶段：全局光照与局部叶影
+
+### 11.1 命令与输出
+
+```bash
+# 单模块单档
+python run_lab.py --input results/phase2_round2/originals \
+  --output results/phase3_smoke_light --module lighting --level medium --seed 99 --limit 1
+python run_lab.py --input results/phase2_round2/originals \
+  --output results/phase3_smoke_shadow --module shadow --level medium --seed 99 --limit 1
+
+# 正式验收：两模块三档 + 两行四列对比
+python run_lab.py --input results/phase2_round2/originals \
+  --output results/phase3_light_shadow --module light_shadow --level all \
+  --config config/augmentation.yaml --seed 99 --limit 4
+
+# 复现
+python run_lab.py --input results/phase2_round2/originals \
+  --output results/phase3_repeat --module light_shadow --level all \
+  --config config/augmentation.yaml --seed 99 --limit 4
+```
+
+输出：
+
+```text
+originals/<stem>__original.png
+lighting/<stem>__lighting__{weak,medium,strong}.png
+shadow/<stem>__shadow__{weak,medium,strong}.png
+comparison/light_shadow/<stem>__comparison.jpg   # 2 行 × 4 列
+augmentation_records.csv
+run_metadata.json
+```
+
+单模块 `--level all` 只生成一行四列对比，目录为 `comparison/lighting/` 或
+`comparison/shadow/`。`light_shadow --level weak/medium/strong` 不生成拼图。
+
+### 11.2 lighting 参数与算法
+
+YAML：
+
+```yaml
+lighting:
+  enabled: true
+  direction: random
+  brighten_probability: 0.50
+  max_exposure_increase: 0.03
+  levels:
+    weak:   {gain_ratio: [1.06,1.10], gamma_delta: [0.025,0.045], contrast: 0.010}
+    medium: {gain_ratio: [1.15,1.22], gamma_delta: [0.065,0.095], contrast: 0.020}
+    strong: {gain_ratio: [1.28,1.38], gamma_delta: [0.115,0.155], contrast: 0.030}
+```
+
+- 方向由独立 `light_direction_seed` 决定，同图三档共用；
+- 等级 rng 只采样 gain_ratio / gamma_delta / contrast；
+- bright: `g=r, gamma=1-d`；dark: `g=1/r, gamma=1+d`；
+- 以 `max(R,G,B)` 查 256 项比例表，三通道共用同一比例；
+- 依次尝试 mix `1.0/0.75/0.5/0.25`，选择首个满足新增过曝、欠曝均不超过
+  `max_exposure_increase` 的结果；仍不满足则 mix=0、返回原图副本并追加
+  `lighting_guard_identity` 警告。
+- `applied` 记录 `light_direction`、`light_direction_seed`、`light_gain`、
+  `light_gamma`、`light_contrast`、`light_mix`、原图/输出过欠曝比例。
+
+### 11.3 shadow 参数与算法
+
+YAML：
+
+```yaml
+shadow:
+  enabled: true
+  mask_long_side: 640
+  coverage_range: [0.10, 0.35]
+  sigma_ratio: [0.009, 0.022]
+  leaf_count: [5, 9]
+  branch_probability: 0.65
+  max_attempts: 12
+  levels:
+    weak:   {strength: [0.12,0.18]}
+    medium: {strength: [0.24,0.32]}
+    strong: {strength: [0.38,0.48]}
+```
+
+- 在 `mask_long_side` 低分辨率掩膜上生成 5~9 片有方向关系的叶簇多边形，
+  以 0.65 概率生成一条细枝折线；
+- 只对掩膜做高斯模糊（`sigma_ratio`），再 `INTER_LINEAR` 放回原尺寸；
+  `M<1/255` 置零，M=0 处原图逐像素不变；
+- 同一 `shadow_mask_seed` 生成同一张掩膜，三档几何完全一致，只改变
+  `shadow_strength`；
+- 合成：`I'=round(I*(1-s*M))`，保留果粒/叶脉纹理；
+- 覆盖率必须在 YAML 区间内且 support ≤0.65，最多尝试 12 次；失败明确报错。
+- `applied` 记录 `shadow_mask_seed`、`shadow_strength`、coverage、support、
+  sigma、叶片数、枝宽和完整 `geometry`。
+
+### 11.4 CSV 与重放
+
+原 49 列保留，按工单顺序追加 13 列，共 **62 列**：
+
+`light_direction, light_direction_seed, light_gain, light_gamma,
+light_contrast, light_mix, shadow_mask_seed, shadow_strength, shadow_coverage,
+shadow_support, shadow_sigma_px, shadow_leaf_count, shadow_branch_width_px`。
+
+`params_json` 保留完整实际参数和 shadow geometry。两个模块均提供
+`replay(image, applied)`：只读取 JSON 中的实际参数，不重新抽样、不依赖当前
+YAML；会校验 `method`、`algorithm_version` 和输入尺寸。CSV 合并键仍为
+`(original_relpath,module,level)`，同一目录重跑替换同键。
+
+### 11.5 第三阶段验收结果
+
+- 输入：`results/phase2_round2/originals` 排序前 4 张 3072×2048 PNG；
+- 正式输出 `results/phase3_light_shadow/`：
+  - 4 张原图参考；
+  - 12 张 lighting；
+  - 12 张 shadow；
+  - 4 张 2048×832 对比图；
+  - CSV 24 行、62 列；
+  - metadata：modules `[lighting, shadow]`，level `all`，image_count 4，
+    outputs_written 24，failures 0。
+- 24/24 PNG 与 `results/phase3_repeat/` 逐像素一致；
+- 24/24 行 JSON replay 与输出逐像素一致；
+- 两张独立 medium（lighting/shadow）与正式批次首图中档逐像素一致；
+- 正式目录原命令重跑后 CSV 仍为 24 行；
+- 输入 8 张 PNG 的 SHA-256 前后一致。
+
+实际方向（与工单预测表一致）：
+
+| original_relpath | 方向 |
+|---|---|
+| trigger_000030_camera0... | dark |
+| trigger_000030_camera1... | bright |
+| trigger_000031_camera0... | dark |
+| trigger_000031_camera1... | bright |
+
+光照三档 mix 均为 1.0，未触发回退；四张样图中新增过曝比例最大约
+0.0002（远低于 0.03），欠曝无新增。三档输出灰度均值可分辨，绿色主通道
+比例保持。
+
+阴影实际 coverage 0.199~0.322，support 0.243~0.386，强度 0.139~0.455；
+同图三档 geometry 完全相同。人工查看 4 张拼图和一张偏暗/一张偏亮 strong PNG：
+阴影局部、软边、无硬矩形/全图蒙灰/明显重复；果粒和叶脉纹理保留。
+阴影整体偏大、偏软，叶簇轮廓在部分图上不够清晰；位置随机，未对准果穗
+（无检测/分割），这是本方法的已知局限。
+
+### 11.6 第三阶段局限
+
+- lighting 只是二维 RGB 光度模拟，不估计真实曝光/太阳角度/照度；
+- 纯白/高饱和像素在 tone 曲线端点锚定，变化较小；
+- 保护逻辑可能降低 mix 或退回原图，CSV 会记录实际 mix 和 warning；
+- shadow 是低分辨率软掩膜放回原尺寸，边缘柔度和叶簇轮廓受 sigma 影响；
+- shadow 位置随机，不能保证落在果穗上；贴纸感/悬浮感需人工继续检查；
+- 不实现深度、检测、分割、生成式补背景或新增强模块。
+
+---
+
+## 12. 未实现 / 限制
 
 - 不实现 SAM2、Grounding DINO、RGB-D 重投影、生成式图像外扩；
 - 运动模糊只做线性核，不做复杂相机轨迹；extreme 仅测试；

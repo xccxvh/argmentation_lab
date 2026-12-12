@@ -1,15 +1,17 @@
-"""统一运行入口（第一阶段收缩版）。
+"""统一运行入口。
 
-只包含两个模块：
+已注册模块：
     distance      距离 / 尺度泛化
     motion_blur   轻微运动模糊泛化
+    lighting      全局光照强度
+    shadow        局部叶影 / 细枝阴影
 
 输出
 ----
 <output>/
     originals/                         原图（解码后的 RGB 参考图）
-    distance/                          距离泛化结果
-    motion_blur/                       运动模糊结果
+    <module>/                          各模块增强结果
+    comparison/<group>/                新模块三档对比图（仅 --level all）
     augmentation_records.csv           每张增强图的参数与质量记录
     run_metadata.json                  本次运行配置与软件版本
 
@@ -31,16 +33,23 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from . import distance, motion_blur
+from . import distance, lighting, motion_blur, shadow
 from .image_loader import list_images, load_image
 
 MODULES = {
     "distance": distance,
     "motion_blur": motion_blur,
+    "lighting": lighting,
+    "shadow": shadow,
 }
-MODULE_ORDER = {"distance": 0, "motion_blur": 1}
+MODULE_ORDER = {
+    "distance": 0,
+    "motion_blur": 1,
+    "lighting": 2,
+    "shadow": 3,
+}
 BASE_LEVELS = ["weak", "medium", "strong"]
 MOTION_LEVELS = ["weak", "medium", "strong", "extreme"]
 LEVELS = MOTION_LEVELS
@@ -98,6 +107,20 @@ FIELDNAMES = [
     "kernel_center_offset_px",
     "kernel_centroid_to_anchor_px",
     "direction_seed",
+    # 第三阶段新增字段（按工单顺序追加，原列不重排）
+    "light_direction",
+    "light_direction_seed",
+    "light_gain",
+    "light_gamma",
+    "light_contrast",
+    "light_mix",
+    "shadow_mask_seed",
+    "shadow_strength",
+    "shadow_coverage",
+    "shadow_support",
+    "shadow_sigma_px",
+    "shadow_leaf_count",
+    "shadow_branch_width_px",
 ]
 
 
@@ -173,7 +196,200 @@ def _build_params(config: dict, module: str, level: str) -> dict:
         params.setdefault(
             "shake_jitter_deg", module_cfg.get("shake_jitter_deg", 20)
         )
+    elif module == "lighting":
+        params.setdefault("direction", module_cfg.get("direction"))
+        params.setdefault(
+            "brighten_probability",
+            module_cfg.get("brighten_probability"),
+        )
+        params.setdefault(
+            "max_exposure_increase",
+            module_cfg.get("max_exposure_increase"),
+        )
+    elif module == "shadow":
+        for key in (
+            "mask_long_side",
+            "coverage_range",
+            "sigma_ratio",
+            "leaf_count",
+            "branch_probability",
+            "max_attempts",
+        ):
+            params.setdefault(key, module_cfg.get(key))
     return params
+
+
+NEW_MODULES = ("lighting", "shadow")
+NEW_GROUP = "light_shadow"
+OLD_MODULES = ("distance", "motion_blur")
+
+
+def _module_block(config: dict, name: str) -> dict:
+    block = config.get(name)
+    if not isinstance(block, dict):
+        raise ValueError(f"配置文件缺少模块块: {name}")
+    return block
+
+
+def _module_enabled(block: dict) -> bool:
+    return bool(block.get("enabled", True))
+
+
+def _resolve_jobs(
+    config: dict, module: str, level: str
+) -> list[tuple[str, str]]:
+    """把 --module / --level 展开为实际 (module, level) 任务。"""
+    module = str(module).lower()
+    level = str(level).lower()
+    if level not in (*LEVELS, "all"):
+        raise ValueError(f"未知等级: {level!r}")
+
+    if module in OLD_MODULES:
+        if level == "all":
+            raise ValueError(f"旧模块 {module} 不支持 --level all")
+        block = _module_block(config, module)
+        if not _module_enabled(block):
+            raise ValueError(f"模块 {module} 已禁用")
+        if level not in block.get("levels", {}):
+            raise ValueError(f"模块 {module} 没有等级 {level}")
+        return [(module, level)]
+
+    if module == "all":
+        if level == "all":
+            raise ValueError("--module all 不支持 --level all")
+        if level == "extreme":
+            block = _module_block(config, "motion_blur")
+            if not _module_enabled(block):
+                raise ValueError("motion_blur 已禁用，无法运行 extreme")
+            if "extreme" not in block.get("levels", {}):
+                raise ValueError("motion_blur 缺少 extreme 等级")
+            print(
+                "[info] 等级 extreme 不适用于 ['distance']，已跳过",
+                file=sys.stderr,
+            )
+            return [("motion_blur", "extreme")]
+        jobs = []
+        for name in OLD_MODULES:
+            block = _module_block(config, name)
+            if not _module_enabled(block):
+                continue
+            if level not in block.get("levels", {}):
+                raise ValueError(f"模块 {name} 没有等级 {level}")
+            jobs.append((name, level))
+        if not jobs:
+            raise ValueError("distance 和 motion_blur 都已禁用")
+        return jobs
+
+    if module in NEW_MODULES:
+        block = _module_block(config, module)
+        if not _module_enabled(block):
+            raise ValueError(f"模块 {module} 已禁用")
+        if level == "extreme":
+            raise ValueError(f"新模块 {module} 不支持 extreme")
+        levels = BASE_LEVELS if level == "all" else [level]
+        for lvl in levels:
+            if lvl not in block.get("levels", {}):
+                raise ValueError(f"模块 {module} 没有等级 {lvl}")
+        return [(module, lvl) for lvl in levels]
+
+    if module == NEW_GROUP:
+        if level == "extreme":
+            raise ValueError("light_shadow 分组不支持 extreme")
+        blocks = {}
+        missing = []
+        for name in NEW_MODULES:
+            block = config.get(name)
+            if not isinstance(block, dict):
+                missing.append(name)
+            else:
+                blocks[name] = block
+        if missing:
+            raise ValueError(
+                f"{NEW_GROUP} 缺少整块配置: {missing}"
+            )
+        enabled = []
+        for name in NEW_MODULES:
+            if _module_enabled(blocks[name]):
+                enabled.append(name)
+            else:
+                print(
+                    f"[info] 模块 {name} 已禁用，{NEW_GROUP} 跳过",
+                    file=sys.stderr,
+                )
+        if not enabled:
+            raise ValueError(f"{NEW_GROUP} 的两个模块都已禁用")
+        levels = BASE_LEVELS if level == "all" else [level]
+        for name in enabled:
+            for lvl in levels:
+                if lvl not in blocks[name].get("levels", {}):
+                    raise ValueError(f"模块 {name} 没有等级 {lvl}")
+        jobs = []
+        for name in enabled:
+            for lvl in levels:
+                jobs.append((name, lvl))
+        return jobs
+
+    raise ValueError(f"未知模块/分组: {module!r}")
+
+
+def _assert_safe_output(path: Path, input_files: set[Path]) -> None:
+    resolved = path.resolve()
+    if resolved in input_files:
+        raise RuntimeError(f"拒绝覆盖输入文件: {resolved}")
+
+
+def _preview_tile(image: np.ndarray, label: str) -> Image.Image:
+    """固定 512×416 卡片：512×384 内容 + 32 px 标题带。"""
+    pil = Image.fromarray(image, mode="RGB")
+    pil.thumbnail((512, 384), Image.LANCZOS)
+    canvas = Image.new("RGB", (512, 416), (235, 235, 235))
+    x = (512 - pil.width) // 2
+    y = 32 + (384 - pil.height) // 2
+    canvas.paste(pil, (x, y))
+    draw = ImageDraw.Draw(canvas)
+    draw.text((8, 6), str(label), fill=(20, 20, 20))
+    return canvas
+
+
+def _tile_label(module: str, level: str, applied: dict) -> str:
+    if module == "lighting":
+        direction = str(applied.get("light_direction", "")).capitalize()
+        return f"Lighting {direction} {level}".strip()
+    if module == "shadow":
+        strength = applied.get("shadow_strength")
+        if strength is not None:
+            return f"Shadow {level} s={float(strength):.2f}"
+        return f"Shadow {level}"
+    return f"{module} {level}"
+
+
+def _save_comparison(
+    tiles: dict, modules: list[str], path: Path
+) -> None:
+    """按 Original/Weak/Medium/Strong 生成一行或两行对比图。"""
+    if not modules:
+        raise ValueError("对比图 modules 为空")
+    required = ["original"]
+    for name in modules:
+        for level in BASE_LEVELS:
+            required.append((name, level))
+    missing = [key for key in required if key not in tiles]
+    if missing:
+        raise RuntimeError(f"对比图缺少图块: {missing}")
+
+    width, height = 512, 416
+    canvas = Image.new(
+        "RGB", (4 * width, len(modules) * height), (255, 255, 255)
+    )
+    for row, name in enumerate(modules):
+        keys = ["original"] + [(name, level) for level in BASE_LEVELS]
+        for col, key in enumerate(keys):
+            canvas.paste(tiles[key], (col * width, row * height))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        canvas.save(path, format="JPEG", quality=92)
+    except Exception as exc:
+        raise OSError(f"对比图写入失败: {path} ({exc})") from exc
 
 
 def _save_png(image: np.ndarray, path: Path) -> None:
@@ -273,6 +489,10 @@ def _apply_extra_quality_checks(
         message = f"padding_area:{padding:.3f}"
         issues = f"{issues};{message}" if issues else message
         status = "warning"
+    if applied.get("lighting_guard_identity"):
+        message = "lighting_guard_identity"
+        issues = f"{issues};{message}" if issues else message
+        status = "warning"
     return status, issues
 
 
@@ -367,6 +587,29 @@ def _row_from_result(
             applied.get("direction_seed")
             if applied.get("direction_seed") is not None
             else ""
+        ),
+        "light_direction": applied.get("light_direction", ""),
+        "light_direction_seed": (
+            applied.get("light_direction_seed")
+            if applied.get("light_direction_seed") is not None
+            else ""
+        ),
+        "light_gain": applied.get("light_gain", ""),
+        "light_gamma": applied.get("light_gamma", ""),
+        "light_contrast": applied.get("light_contrast", ""),
+        "light_mix": applied.get("light_mix", ""),
+        "shadow_mask_seed": (
+            applied.get("shadow_mask_seed")
+            if applied.get("shadow_mask_seed") is not None
+            else ""
+        ),
+        "shadow_strength": applied.get("shadow_strength", ""),
+        "shadow_coverage": applied.get("shadow_coverage", ""),
+        "shadow_support": applied.get("shadow_support", ""),
+        "shadow_sigma_px": applied.get("shadow_sigma_px", ""),
+        "shadow_leaf_count": applied.get("shadow_leaf_count", ""),
+        "shadow_branch_width_px": applied.get(
+            "shadow_branch_width_px", ""
         ),
     }
 
@@ -473,21 +716,34 @@ def _load_config(path: Path) -> dict:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="葡萄绿果期图像泛化：距离 / 运动模糊（第一阶段收缩版）"
+        description="葡萄绿果期图像泛化：距离 / 运动模糊 / 光照 / 叶影"
     )
     parser.add_argument("--input", required=True, help="输入图片或图片目录")
     parser.add_argument("--output", required=True, help="输出目录")
     parser.add_argument(
         "--module",
-        choices=["distance", "motion_blur", "all"],
+        choices=[
+            "distance",
+            "motion_blur",
+            "all",
+            "lighting",
+            "shadow",
+            "light_shadow",
+        ],
         default="all",
-        help="要运行的模块；all 表示当前两个模块，不代表之前七类",
+        help=(
+            "要运行的模块/分组；all 仍只表示 distance+motion_blur；"
+            "light_shadow 表示 lighting+shadow"
+        ),
     )
     parser.add_argument(
         "--level",
-        choices=LEVELS,
+        choices=[*LEVELS, "all"],
         default="weak",
-        help="增强等级，默认 weak；extreme 仅 motion_blur 支持",
+        help=(
+            "增强等级，默认 weak；extreme 仅 motion_blur 支持；"
+            "all 用于新模块/light_shadow 的三档批量"
+        ),
     )
     parser.add_argument("--seed", type=int, default=None, help="覆盖 YAML 中的全局种子")
     parser.add_argument(
@@ -503,13 +759,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     return parser
 
-
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
     project_root = Path(__file__).resolve().parents[1]
     config_path = (
-        Path(args.config) if args.config else project_root / "config" / "augmentation.yaml"
+        Path(args.config)
+        if args.config
+        else project_root / "config" / "augmentation.yaml"
     )
     try:
         config = _load_config(config_path)
@@ -518,40 +775,39 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     seed = int(args.seed if args.seed is not None else config.get("seed", 0))
-    requested = ["distance", "motion_blur"] if args.module == "all" else [args.module]
-    modules = []
-    unsupported_levels = []
-    for name in requested:
-        if not bool(config.get(name, {}).get("enabled", True)):
-            continue
-        if args.level not in config.get(name, {}).get("levels", {}):
-            unsupported_levels.append(name)
-            continue
-        modules.append(name)
-    if not modules:
-        print(
-            f"[error] 没有模块支持等级 {args.level}: {requested}",
-            file=sys.stderr,
-        )
-        return 1
-    if unsupported_levels:
-        print(
-            f"[info] 等级 {args.level} 不适用于 {unsupported_levels}，已跳过",
-            file=sys.stderr,
-        )
-    for name in modules:
-        _build_params(config, name, args.level)  # 提前校验等级配置
-
-    input_path = Path(args.input)
-    output_root = Path(args.output)
-    output_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        images = list_images(input_path, exclude_dir=output_root)
+        jobs = _resolve_jobs(config, args.module, args.level)
+        for name, lvl in jobs:
+            _build_params(config, name, lvl)
     except Exception as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 1
 
+    modules = list(dict.fromkeys(name for name, _ in jobs))
+    metadata_level = "all" if args.level == "all" else args.level
+
+    input_path = Path(args.input)
+    output_root = Path(args.output)
+    try:
+        if input_path.exists() and output_root.resolve() == input_path.resolve():
+            print(
+                "[error] 输出根不能等于输入目录/文件，拒绝覆盖",
+                file=sys.stderr,
+            )
+            return 1
+        output_root.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        print(f"[error] 输出目录准备失败: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        all_images = list_images(input_path, exclude_dir=output_root)
+    except Exception as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
+
+    images = all_images
     if args.limit and args.limit > 0:
         images = images[: args.limit]
     if not images:
@@ -560,7 +816,20 @@ def main(argv: list[str] | None = None) -> int:
 
     input_root = input_path if input_path.is_dir() else input_path.parent
     stems = _assign_stems(images, input_root)
+    input_files = {path.resolve() for path in all_images}
     quality_cfg = config.get("quality", {}) or {}
+
+    comparison_mode = args.level == "all" and args.module in (
+        "lighting",
+        "shadow",
+        "light_shadow",
+    )
+    if len(modules) == 2:
+        comparison_group = "light_shadow"
+    elif len(modules) == 1:
+        comparison_group = modules[0]
+    else:
+        comparison_group = ""
 
     rows: list[dict] = []
     failures = 0
@@ -571,16 +840,24 @@ def main(argv: list[str] | None = None) -> int:
         try:
             image = load_image(path)
         except Exception as exc:
-            print(f"[{index}/{len(images)}] [error] 读取失败 {path}: {exc}", file=sys.stderr)
+            print(
+                f"[{index}/{len(images)}] [error] 读取失败 {path}: {exc}",
+                file=sys.stderr,
+            )
             failures += 1
             continue
 
         stem = stems[path]
         original_out = output_root / "originals" / f"{stem}__original.png"
         try:
+            _assert_safe_output(original_out, input_files)
             _save_png(image, original_out)
         except Exception as exc:
-            print(f"[{index}/{len(images)}] [error] 原图保存失败 {original_out}: {exc}", file=sys.stderr)
+            print(
+                f"[{index}/{len(images)}] [error] 原图保存失败 "
+                f"{original_out}: {exc}",
+                file=sys.stderr,
+            )
             failures += 1
             continue
 
@@ -589,17 +866,26 @@ def main(argv: list[str] | None = None) -> int:
             f"({image.shape[1]}x{image.shape[0]})"
         )
 
-        for module_name in modules:
+        tiles: dict = {}
+        for module_name, level in jobs:
             module = MODULES[module_name]
-            params = _build_params(config, module_name, args.level)
+            params = _build_params(config, module_name, level)
             subseed = stable_subseed(
-                seed, relpath.as_posix(), module_name, args.level
+                seed, relpath.as_posix(), module_name, level
             )
             rng = np.random.default_rng(subseed)
+
             if module_name == "motion_blur":
-                # 方向只由图片路径决定，不包含等级：同图四等级方向一致
                 params["direction_seed"] = stable_subseed(
                     seed, relpath.as_posix(), "motion_blur", "direction"
+                )
+            elif module_name == "lighting":
+                params["light_direction_seed"] = stable_subseed(
+                    seed, relpath.as_posix(), "lighting", "direction"
+                )
+            elif module_name == "shadow":
+                params["shadow_mask_seed"] = stable_subseed(
+                    seed, relpath.as_posix(), "shadow", "mask"
                 )
 
             try:
@@ -609,7 +895,6 @@ def main(argv: list[str] | None = None) -> int:
                 failures += 1
                 continue
 
-            # 运动模糊：记录模糊前后的 Laplacian 方差比
             if module_name == "motion_blur":
                 lap_before = _laplacian_variance(image)
                 lap_after = _laplacian_variance(out)
@@ -627,9 +912,10 @@ def main(argv: list[str] | None = None) -> int:
             out_path = (
                 output_root
                 / module_name
-                / f"{stem}__{module_name}__{args.level}.png"
+                / f"{stem}__{module_name}__{level}.png"
             )
             try:
+                _assert_safe_output(out_path, input_files)
                 _save_png(out, out_path)
             except Exception as exc:
                 print(f"  [error] 写入失败 {out_path}: {exc}", file=sys.stderr)
@@ -640,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
             applied.update(
                 {
                     "module": module_name,
-                    "level": args.level,
+                    "level": level,
                     "seed": int(seed),
                     "subseed": int(subseed),
                     "config_file": str(config_path),
@@ -652,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
                     relpath=relpath,
                     image=image,
                     module_name=module_name,
-                    level=args.level,
+                    level=level,
                     seed=seed,
                     subseed=subseed,
                     out=out,
@@ -664,11 +950,33 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             total_outputs += 1
+            if comparison_mode:
+                tiles[(module_name, level)] = _preview_tile(
+                    out, _tile_label(module_name, level, applied)
+                )
             suffix = f"  [warning] {issues}" if issues else ""
             print(
-                f"  {module_name}: {out_path.name} "
+                f"  {module_name} {level}: {out_path.name} "
                 f"seed={subseed} {status}{suffix}"
             )
+
+        if comparison_mode:
+            tiles["original"] = _preview_tile(image, "Original")
+            comp_path = (
+                output_root
+                / "comparison"
+                / comparison_group
+                / f"{stem}__comparison.jpg"
+            )
+            try:
+                _assert_safe_output(comp_path, input_files)
+                _save_comparison(tiles, modules, comp_path)
+            except Exception as exc:
+                print(
+                    f"  [error] 对比图失败 {comp_path}: {exc}",
+                    file=sys.stderr,
+                )
+                failures += 1
 
     csv_path = output_root / "augmentation_records.csv"
     _merge_records(csv_path, rows)
@@ -678,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
         config_path=config_path,
         config=config,
         modules=modules,
-        level=args.level,
+        level=metadata_level,
         seed=seed,
         limit=args.limit,
         image_count=len(images),
@@ -692,7 +1000,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"参数记录: {csv_path}")
     print(f"原图参考: {output_root / 'originals'}")
+    if comparison_mode:
+        print(f"对比图: {output_root / 'comparison' / comparison_group}")
     if failures:
-        print(f"[warn] 有 {failures} 个失败项，请查看上方错误信息", file=sys.stderr)
+        print(
+            f"[warn] 有 {failures} 个失败项，请查看上方错误信息",
+            file=sys.stderr,
+        )
         return 1
     return 0

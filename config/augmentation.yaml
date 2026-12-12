@@ -1,8 +1,7 @@
 # ============================================================
-# 第二阶段：运动模糊增强 + 非线性尺度泛化
-#   1. motion_blur  固定参考分辨率模糊长度，四等级
-#   2. distance     保留 scale_pad 基准；新增 nonlinear_scale
-# 其余光照、色彩、阴影、遮挡、噪声等方向仍不实现。
+# 第三阶段：全局光照强度 + 局部叶影
+#   在既有 distance / motion_blur 基础上新增 lighting / shadow；
+#   前两轮参数保持不变。
 # ============================================================
 
 # 全局默认随机种子；命令行 --seed 可覆盖
@@ -85,3 +84,28 @@ quality:
   max_black_border_ratio: 0.50
   border_fraction: 0.02
   max_padding_area_ratio: 0.20
+
+# ---------------- 全局光照强度 ----------------
+lighting:
+  enabled: true
+  direction: random
+  brighten_probability: 0.50
+  max_exposure_increase: 0.03
+  levels:
+    weak:   {gain_ratio: [1.06, 1.10], gamma_delta: [0.025, 0.045], contrast: 0.010}
+    medium: {gain_ratio: [1.15, 1.22], gamma_delta: [0.065, 0.095], contrast: 0.020}
+    strong: {gain_ratio: [1.28, 1.38], gamma_delta: [0.115, 0.155], contrast: 0.030}
+
+# ---------------- 局部叶影 ----------------
+shadow:
+  enabled: true
+  mask_long_side: 640
+  coverage_range: [0.10, 0.35]
+  sigma_ratio: [0.009, 0.022]
+  leaf_count: [5, 9]
+  branch_probability: 0.65
+  max_attempts: 12
+  levels:
+    weak:   {strength: [0.12, 0.18]}
+    medium: {strength: [0.24, 0.32]}
+    strong: {strength: [0.38, 0.48]}
